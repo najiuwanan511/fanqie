@@ -68,7 +68,9 @@ class TestDraftRevision(unittest.TestCase):
         editor_frame = """<textarea aria-label="标题">第170章 幽冥蛟</textarea><textarea aria-label="正文">不应被修改</textarea>
             <button onclick="document.querySelector('dialog').showModal()">发布设置</button>
             <button onclick="window.directClicked=true">发布</button>
-            <dialog><h1>发布设置</h1><button class=no-ai>否</button>
+            <dialog><h1>发布设置</h1>
+              <div role=radiogroup aria-label="是否使用 AI"><button class=no-ai role=radio aria-checked=false
+                onclick="this.setAttribute('aria-checked','true')">否</button></div>
               <input type=checkbox class=schedule><input type=date><input type=time>
               <button class=confirm onclick="window.confirmClicked=true">确认发布</button></dialog>"""
         routes = {manage: html, "/edit": edit, "/editor-frame": editor_frame}

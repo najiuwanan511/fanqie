@@ -165,14 +165,33 @@ def _run_installer(msi, folder, log):
                           cwd=log.parent, creationflags=subprocess.CREATE_NO_WINDOW).returncode
 
 
-def _after_install(exe, expected, code):
+def _msi_reported_security_warning(log):
+    if log is None:
+        return False
+    marker = "Note: 1: 1926 2: 5 3:"
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 2 * 1024 * 1024))
+            tail = stream.read()
+        return marker.encode("ascii") in tail or marker.encode("utf-16-le") in tail
+    except OSError:
+        return False
+
+
+def _after_install(exe, expected, code, log=None):
     if code == 3010 or code == 1641:
         return "reboot", "Windows 安装程序提示需重启 Windows 才能完成升级。"
+    if code == 1618:
+        return "failed", "Windows 正在运行另一笔安装或卸载（1618）。请等它结束再更新，不要重复启动安装包。"
+    warning = _msi_reported_security_warning(log)
     if code != 0:
+        if code == 1926 or warning:
+            return "failed", f"升级未完成（{code}）。安装日志记录到 Windows 回滚文件权限错误（1926／拒绝访问）；未自动重复安装。"
         return "failed", f"Windows 安装程序返回 {code}。"
     if registered_install() != (exe, expected):
         return "failed", "安装程序已退出，但未确认原位置已升级到目标版本。"
-    return "ok", f"已更新到 {expected}。"
+    suffix = " Windows 安装日志记录了回滚文件权限警告；已核对新版本和原路径。" if warning else ""
+    return "ok", f"已更新到 {expected}。{suffix}"
 
 
 def _notify(message, failed=True):
@@ -211,8 +230,9 @@ def run_helper(job: Path):
         properties = _msi_properties(msi)
         if properties.get("UpgradeCode", "").upper() != UPGRADE_CODE or properties.get("ProductVersion") != new:
             raise ValueError("安装包的产品标识或版本不符。")
-        code = _run_installer(msi, exe.parent, job / "install.log")
-        state, message = _after_install(exe, new, code)
+        log = job / "install.log"
+        code = _run_installer(msi, exe.parent, log)
+        state, message = _after_install(exe, new, code, log)
     except Exception as exc:
         state, message = "failed", str(exc)
     finally:

@@ -45,7 +45,8 @@ class TestInstallerHandoff(unittest.TestCase):
                 (job / "released").touch()
             kernel = Mock()
             kernel.WaitForSingleObject.return_value = status
-            with (patch.object(install, "acquire_lock") as lock,
+            with (patch.object(install, "VERSION", "1.6.4"),
+                  patch.object(install, "acquire_lock") as lock,
                   patch.object(install, "_open_parent", return_value=(kernel, 42)),
                   patch.object(install, "registered_install", side_effect=[(exe,"1.6.4"),(exe,"1.6.4"),(exe,"1.6.5")]),
                   patch.object(install, "_msi_properties", return_value={"UpgradeCode":install.UPGRADE_CODE if correct_product else "{other}",

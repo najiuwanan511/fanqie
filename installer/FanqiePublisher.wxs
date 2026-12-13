@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="番茄小说自动发布工具" Manufacturer="Fanqie Publisher" Version="1.6.4"
+  <Package Name="番茄小说自动发布工具" Manufacturer="Fanqie Publisher" Version="1.6.5"
            UpgradeCode="B63F330C-E55C-46AF-AD58-925969E063A3" Scope="perUser"
            Language="2052" Codepage="936" InstallerVersion="500" Compressed="yes">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装更新的版本。" />
@@ -8,6 +8,12 @@
     <Icon Id="AppIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="SavedInstallDir" Root="HKCU" Key="Software\FanqiePublisher\Installer"
+                      Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" Before="CostFinalize"
+                 Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.SetupNotice)" />
     <Feature Id="MainFeature" Title="番茄小说自动发布工具" Level="1">

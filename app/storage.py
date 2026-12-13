@@ -69,6 +69,10 @@ def _write_json(path: Path, data: Any) -> None:
     tmp_path.replace(path)
 
 
+def save_browser_state(state: Dict[str, Any]) -> None:
+    _write_json(STORAGE_STATE_FILE, state)
+
+
 # -------------------- 登录状态持久化 --------------------
 
 def get_session_state() -> Dict[str, Any]:

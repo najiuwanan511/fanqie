@@ -14,6 +14,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from hashlib import sha256
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -36,6 +37,15 @@ class SubmissionUncertainError(EditorNavigationError):
 
 class TaskStoppedError(RuntimeError):
     """用户主动停止任务时抛出。"""
+
+
+def _serialized_start(method):
+    """Guard the preflight and thread.start() together, across all browser jobs."""
+    @wraps(method)
+    def start(self, *args, **kwargs):
+        with self._start_lock:
+            return method(self, *args, **kwargs)
+    return start
 
 
 def normalize_book_name(name: str) -> str:
@@ -77,7 +87,7 @@ def _has_fanqie_auth_cookies(ctx: Any) -> bool:
 def _save_context_cookies(ctx: Any) -> None:
     try:
         storage.ensure_dirs()
-        ctx.storage_state(path=str(storage.STORAGE_STATE_FILE))
+        storage.save_browser_state(ctx.storage_state())
     except Exception:
         pass
 
@@ -781,6 +791,7 @@ class TaskStatus:
 class FanqieAutomator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._stop_requested = False
@@ -875,14 +886,25 @@ class FanqieAutomator:
 
     def _launch_persistent_context(self, playwright_obj: Any, headless: bool = False):
         storage.ensure_dirs()
-        ctx = playwright_obj.firefox.launch_persistent_context(
-            user_data_dir=str(storage.BROWSER_PROFILE_DIR),
-            headless=headless,
-            no_viewport=True,
-            locale="zh-CN",
-        )
+        if headless:
+            # The Playwright owner closes this browser even when a task raises.
+            # Its temporary Firefox profile never acquires the interactive lock.
+            state = storage.STORAGE_STATE_FILE
+            options = {"storage_state": str(state)} if state.is_file() else {}
+            try:
+                browser = playwright_obj.firefox.launch(headless=True)
+                ctx = browser.new_context(no_viewport=True, locale="zh-CN", **options)
+            except Exception as exc:
+                raise RuntimeError("后台 Firefox 启动或恢复登录失败。请先关闭本工具的登录窗口，再重试；若仍失败，请重新登录。") from exc
+        else:
+            ctx = playwright_obj.firefox.launch_persistent_context(
+                user_data_dir=str(storage.BROWSER_PROFILE_DIR),
+                headless=False,
+                no_viewport=True,
+                locale="zh-CN",
+            )
         self.emit_log("INFO", "已在后台启动内置 Firefox。" if headless else "已打开内置 Firefox 登录窗口。")
-        if _restore_saved_cookies_if_needed(ctx):
+        if not headless and _restore_saved_cookies_if_needed(ctx):
             self.emit_log("INFO", "已恢复此应用保存的番茄登录状态。")
         return ctx
 
@@ -962,6 +984,7 @@ class FanqieAutomator:
 
     # -------------------- 登录浏览器 --------------------
 
+    @_serialized_start
     def open_login_browser(self, target_url: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
             if self._worker_thread and self._worker_thread.is_alive():
@@ -969,6 +992,7 @@ class FanqieAutomator:
             if self._login_thread and self._login_thread.is_alive():
                 self._force_check_login.set()
                 return {"ok": True, "message": "登录浏览器已打开，正在立即检测你的登录状态..."}
+            self._require_background_idle()
 
         selectors = storage.get_selectors()
         url = (target_url or "").strip() or selectors.get("urls", {}).get(
@@ -1037,6 +1061,12 @@ class FanqieAutomator:
 
     # -------------------- 一键获取书籍 --------------------
 
+    def _require_background_idle(self):
+        for thread, name in ((self._sync_thread, "同步作品"), (self._draft_thread, "读取草稿箱")):
+            if thread is not None and thread.is_alive():
+                raise RuntimeError(f"正在{name}，请等本次操作结束。")
+
+    @_serialized_start
     def sync_books_async(self) -> Dict[str, Any]:
         with self._lock:
             if self._worker_thread and self._worker_thread.is_alive():
@@ -1046,6 +1076,7 @@ class FanqieAutomator:
                 return {"ok": True, "message": "正在立即检测已打开的登录浏览器并同步书籍，请稍候..."}
             if self._sync_thread and self._sync_thread.is_alive():
                 return {"ok": True, "message": "正在获取书籍中，请稍候..."}
+            self._require_background_idle()
 
         def _sync_worker() -> None:
             self._browser_alive = True
@@ -1078,6 +1109,7 @@ class FanqieAutomator:
 
     # -------------------- 一键拉取指定书籍的草稿箱列表 --------------------
 
+    @_serialized_start
     def fetch_drafts_async(self, book_id: str) -> Dict[str, Any]:
         book = storage.get_book(book_id)
         if not book:
@@ -1088,8 +1120,7 @@ class FanqieAutomator:
                 raise RuntimeError("当前有发布任务正在运行，请先停止任务。")
             if self._login_thread and self._login_thread.is_alive():
                 raise RuntimeError("请先关闭登录浏览器窗口。")
-            if self._sync_thread and self._sync_thread.is_alive():
-                raise RuntimeError("正在同步作品，请完成后再拉取草稿。")
+            self._require_background_idle()
             if any(task["state"] == "running" for task in self._draft_fetch.values()):
                 raise RuntimeError("正在读取草稿箱，请等本次拉取完成。")
             self._draft_cache.pop(book_id, None)
@@ -1236,16 +1267,68 @@ class FanqieAutomator:
         tag_name = editor_loc.evaluate("el => el.tagName.toLowerCase()")
         editor_loc.click()
         if tag_name in ("textarea", "input"):
-            editor_loc.fill("")
+            editor_loc.fill(content)
+        elif editor_loc.get_attribute("contenteditable") == "plaintext-only":
             editor_loc.fill(content)
         else:
+            # Select only the verified editor; let rich editors apply their own
+            # paste parser rather than replacing React/ProseMirror DOM nodes.
+            editor_loc.evaluate("""el => {
+                el.focus();
+                const range = el.ownerDocument.createRange();
+                range.selectNodeContents(el);
+                const selection = el.ownerDocument.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+            }""")
+            handled = editor_loc.evaluate(r"""(el, text) => {
+                const data = new DataTransfer();
+                data.setData('text/plain', text);
+                const event = new ClipboardEvent('paste', {
+                    clipboardData: data, bubbles: true, cancelable: true, composed: true
+                });
+                // Firefox's native ClipboardEvent can mask a synthetic transfer
+                // while it dispatches. Keep the supplied local DataTransfer.
+                Object.defineProperty(event, 'clipboardData', {value: data});
+                return !el.dispatchEvent(event);
+            }""", content)
+            if handled:
+                return
             editor_loc.fill("")
             paragraphs = content.split("\n")
             for idx, para in enumerate(paragraphs):
+                self._check_control()
                 if para:
                     page.keyboard.insert_text(para)
                 if idx < len(paragraphs) - 1:
-                    page.keyboard.press("Enter")
+                    editor_loc.press("Enter")
+
+    def _verify_written_chapter(self, page, fields, number, title, body, *, settle=False):
+        def normalize(value):
+            return value.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+
+        deadline = time.monotonic() + (2.0 if settle else 0.0)
+        consecutive = 0
+        while True:
+            self._check_control()
+            number_field, title_field, editor = fields()
+            actual = normalize(_read_editor_value(editor))
+            mismatches = [label for label, same in (
+                ("章号", _read_editor_value(number_field).strip() == number),
+                ("标题", _read_editor_value(title_field) == title),
+                ("正文", actual == normalize(body)),
+            ) if not same]
+            if not mismatches:
+                consecutive += 1
+                if consecutive >= (2 if settle else 1):
+                    return
+            else:
+                consecutive = 0
+            if time.monotonic() >= deadline:
+                human = "、".join(mismatches) or "编辑器"
+                info = f"（原稿 {len(body)} 字符，回读 {len(actual)} 字符）" if "正文" in mismatches else ""
+                raise EditorNavigationError(f"{human}填写后未能稳定核对{info}，已停止；本章未点击保存或发布。")
+            page.wait_for_timeout(120)
 
     def _set_switch_state(self, switch_loc: Any, desired_on: bool) -> None:
         state_script = r"""el => {
@@ -1356,6 +1439,73 @@ class FanqieAutomator:
                 return candidate
         return None
 
+    def _set_ai_declaration(self, page, modal, use_ai, timeout_ms):
+        controls = modal.locator("label, input[type=radio], [role=radio]")
+        snapshot = r"""(els, yes) => {
+            const norm = text => (text || '').replace(/\s/g, '').replace(/[：:？?*]+$/g, '').toUpperCase();
+            const question = /^(?:(?:本章|本文|本作品|当前章节)(?:创作)?(?:中)?)?(?:(?:是否|有无)(?:使用|借助|采用|利用)?(?:生成式)?AI(?:辅助)?(?:创作|写作|生成|工具|内容)?|(?:生成式)?AI(?:辅助)?(?:创作|写作|生成)?(?:声明|使用情况))$/;
+            const options = yes ? /^(?:是|使用(?:了)?AI(?:辅助创作)?|有使用AI|AI辅助创作)$/ :
+                /^(?:否|不使用AI(?:辅助创作)?|未使用AI(?:辅助创作)?|没有使用AI|无AI辅助|纯人工创作)$/;
+            const explicit = /AI|纯人工/;
+            const visible = el => !!el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+                && !el.closest('[hidden],[aria-hidden=true],[inert]');
+            const related = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+                .map(id => el.ownerDocument.getElementById(id)?.textContent || '').join(' ');
+            const direct = el => [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE)
+                .map(n => n.data).join('');
+            const root = els[0]?.closest('[role=dialog],[aria-modal=true],dialog,.arco-modal,.byte-modal,.ant-modal');
+            if (!root) return null;
+            const hits = new Map();
+            for (const [index, el] of els.entries()) {
+                const input = el.tagName === 'LABEL' ? el.control || el.querySelector('input[type=radio],[role=radio]') : el;
+                if (!input?.matches('input[type=radio],[role=radio]') || !visible(el)) continue;
+                const label = norm(el.tagName === 'LABEL' ? el.textContent :
+                    el.getAttribute('aria-label') || related(el) || [...(el.labels || [])].map(l => l.textContent).join(' ') || el.textContent);
+                if (!options.test(label)) continue;
+                let scoped = false;
+                for (let node = el.parentElement; node && node !== root; node = node.parentElement) {
+                    const radios = node.querySelectorAll('input[type=radio], [role=radio]');
+                    if (radios.length > 2 || new Set([...radios].map(r => r.name).filter(Boolean)).size > 1) break;
+                    if ([related(node), node.getAttribute('aria-label'), direct(node),
+                        ...[...node.children].filter(c => visible(c) &&
+                            !c.matches('label,input,[role=radio]') && !c.querySelector('input[type=radio],[role=radio]'))
+                            .map(child => child.textContent)].some(text => question.test(norm(text)))) {
+                        scoped = true;
+                        break;
+                    }
+                }
+                if (!scoped && !explicit.test(label)) continue;
+                const state = input.matches('input[type=radio]') ? (input.checked ? 'true' : 'false') :
+                    input.getAttribute('aria-checked');
+                if (!hits.has(input)) hits.set(input, {index, state});
+            }
+            return hits.size === 1 ? [...hits.values()][0] : null;
+        }"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        hit = None
+        while time.monotonic() < deadline:
+            self._check_control()
+            hit = controls.evaluate_all(snapshot, use_ai)
+            if hit and hit["state"] in ("false", "true"):
+                break
+            page.wait_for_timeout(120)
+        if not hit or hit["state"] not in ("false", "true"):
+            raise EditorNavigationError("未能唯一识别发布设置里的 AI 声明及其状态，请核对官网弹窗和作品的 AI 使用设置；本章未提交。")
+        if hit["state"] == "false":
+            self._check_control()
+            try:
+                controls.nth(hit["index"]).click(timeout=timeout_ms)
+            except Exception as exc:
+                raise EditorNavigationError("AI 声明选项不可操作；本章未提交。") from exc
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            self._check_control()
+            hit = controls.evaluate_all(snapshot, use_ai)
+            if hit and hit["state"] == "true":
+                return
+            page.wait_for_timeout(120)
+        raise EditorNavigationError("AI 声明选择后未能回读确认；本章未提交。")
+
     def _complete_publish_modal(
         self,
         page: Any,
@@ -1366,6 +1516,7 @@ class FanqieAutomator:
         teaser_keywords: str,
         selectors: Dict[str, Any],
         editor_scope: Any = None,
+        verify_text=None,
     ) -> str:
         """在编辑器页面点击「下一步」并完成「发布设置」弹窗（供新章发布与草稿箱定时发布共用）。"""
         timeouts = selectors.get("timeouts_ms", {})
@@ -1401,10 +1552,8 @@ class FanqieAutomator:
             raise EditorNavigationError("未识别到独立的「发布设置」弹窗；本章未提交。")
 
         use_ai = bool(book.get("use_ai", False))
-        ai_sels = modal_cfg.get("ai_yes_radio" if use_ai else "ai_no_radio", [])
-        ai_radio, _ = self._find_first_visible(page, ai_sels, timeout_ms=modal_timeout, root=modal_loc)
-        ai_radio.click()
-        self.emit_log("INFO", f"已选择「是否使用 AI」：{'是' if use_ai else '否'}")
+        self._set_ai_declaration(page, modal_loc, use_ai, modal_timeout)
+        self.emit_log("INFO", f"已核对「是否使用 AI」：{'是' if use_ai else '否'}")
 
         sched_switch, _ = self._find_first_visible(
             page, modal_cfg.get("scheduled_switch", []), timeout_ms=modal_timeout, root=modal_loc
@@ -1458,6 +1607,8 @@ class FanqieAutomator:
         if confirm_btn is None:
             raise EditorNavigationError("未找到可核对的确认发布按钮；本章未提交。")
         self._check_control()
+        if verify_text is not None:
+            verify_text()
 
         if dry_run:
             confirm_btn.scroll_into_view_if_needed()
@@ -1599,15 +1750,9 @@ class FanqieAutomator:
         self._fill_input_clean(current_fields()[1], title)
         self._check_control()
         self._fill_content_editor(page, current_fields()[2], body)
-        number, title_input, content_editor = current_fields()
+        _, _, content_editor = current_fields()
         content_editor.evaluate("el => el.blur()")
-        actual_body = normalize_lines(_read_editor_value(content_editor))
-        mismatches = [label for label, same in (
-            ("章号", _read_editor_value(number).strip() == ch_num_str),
-            ("标题", _read_editor_value(title_input) == title),
-            ("正文", actual_body.replace("\xa0", " ") == body.replace("\xa0", " "))) if not same]
-        if mismatches:
-            raise EditorNavigationError(f"{'、'.join(mismatches)}填写后与原稿不一致，已停止；本章未点击保存或发布。")
+        self._verify_written_chapter(page, current_fields, ch_num_str, title, body, settle=True)
         self.emit_log("INFO", f"已分别填写并核对：第 {ch_num_str} 章《{title}》，正文 {len(body)} 字符。")
 
         self._check_control()
@@ -1617,6 +1762,7 @@ class FanqieAutomator:
             draft_btn, _ = self._find_first_visible(
                 page, editor_cfg.get("save_draft_button", []), timeout_ms=el_timeout, root=editor_scope
             )
+            self._verify_written_chapter(page, current_fields, ch_num_str, title, body)
             if dry_run:
                 draft_btn.scroll_into_view_if_needed()
                 self.emit_log(
@@ -1638,6 +1784,7 @@ class FanqieAutomator:
             teaser_keywords=teaser_keywords,
             selectors=selectors,
             editor_scope=editor_scope,
+            verify_text=lambda: self._verify_written_chapter(page, current_fields, ch_num_str, title, body),
         )
 
     def _process_existing_draft(
@@ -1706,6 +1853,7 @@ class FanqieAutomator:
 
     # -------------------- 启动草稿箱批量定时发布 --------------------
 
+    @_serialized_start
     def start_draft_schedule_batch(
         self,
         book_id: str,
@@ -1734,6 +1882,7 @@ class FanqieAutomator:
             if self._login_thread and self._login_thread.is_alive():
                 raise RuntimeError("请先关闭登录浏览器窗口。")
 
+            self._require_background_idle()
             self._stop_requested = False
             self._pause_event.set()
             self._status = TaskStatus(
@@ -1875,6 +2024,7 @@ class FanqieAutomator:
 
     # -------------------- 启动本地稿件批量发布 --------------------
 
+    @_serialized_start
     def start_batch(
         self,
         book_id: str,
@@ -1899,6 +2049,7 @@ class FanqieAutomator:
             if self._login_thread and self._login_thread.is_alive():
                 raise RuntimeError("请先完成登录或关闭登录浏览器窗口，再启动自动发布任务。")
 
+            self._require_background_idle()
             self._stop_requested = False
             self._pause_event.set()
             self._status = TaskStatus(
