@@ -1388,7 +1388,8 @@ class FanqieAutomator:
                 raise EditorNavigationError(f"{human}填写后未能稳定核对{info}，已停止；本章未点击保存或发布。")
             page.wait_for_timeout(120)
 
-    def _set_switch_state(self, switch_loc: Any, desired_on: bool) -> None:
+    @staticmethod
+    def _switch_state(switch_loc):
         state_script = r"""el => {
             const input = el.matches('input[type=checkbox]') ? el : el.querySelector('input[type=checkbox]');
             if (input) return input.checked;
@@ -1401,7 +1402,10 @@ class FanqieAutomator:
             if (el.matches('.arco-switch-unchecked,.byte-switch-unchecked,.ant-switch-unchecked')) return false;
             return null;
         }"""
-        before = switch_loc.evaluate(state_script)
+        return switch_loc.evaluate(state_script, timeout=1200)
+
+    def _set_switch_state(self, switch_loc: Any, desired_on: bool) -> None:
+        before = self._switch_state(switch_loc)
         if before is None:
             raise EditorNavigationError("未能识别「定时发布」开关当前状态；本章未提交。")
         if before != desired_on:
@@ -1410,25 +1414,57 @@ class FanqieAutomator:
         deadline = time.monotonic() + 1.8
         while time.monotonic() < deadline:
             self._check_control()
-            if switch_loc.evaluate(state_script) is desired_on:
+            if self._switch_state(switch_loc) is desired_on:
                 return
             time.sleep(0.1)
         raise EditorNavigationError("未能核对「定时发布」开关设置结果；本章未提交。")
+
+    def _fill_schedule_field(self, page, scope, field, value):
+        """Commit a picker selection through its own footer, never the publish footer."""
+        is_picker = field.evaluate("el => !!el.closest('.arco-picker')", timeout=1200)
+        panel = scope.locator(".arco-timepicker-container:visible,.arco-picker-container:visible")
+        if is_picker and panel.count():
+            try:
+                panel.first.wait_for(state="hidden", timeout=800)
+            except Exception as exc:
+                raise EditorNavigationError("填写排期前已有其他选择面板打开；本章未提交。") from exc
+        self._fill_input_clean(field, value)
+        if is_picker:
+            page.wait_for_timeout(200)
+            if panel.count() > 1:
+                raise EditorNavigationError("日期或时间面板不唯一；本章未提交。")
+            ok = panel.get_by_role("button", name=re.compile(r"^(确定|确认)$"))
+            if ok.count():
+                if ok.count() != 1 or not ok.evaluate(
+                    "el => el.tagName === 'BUTTON' && !(el.form && el.type === 'submit')", timeout=800
+                ):
+                    raise EditorNavigationError("无法唯一确认日期或时间选择器按钮；本章未提交。")
+                self._check_control()
+                ok.click(timeout=1600)
+        field.blur(timeout=1500)
 
     @staticmethod
     def _start_receipt_observer(scope, mode):
         scope.evaluate(r"""mode => {
             window.__fpReceipt?.observer.disconnect();
-            const roots = '[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],.arco-message,.byte-message,.ant-message,[class*="message-success"]';
-            const ok = mode === 'draft' ? /^(?:保存草稿成功|草稿保存成功|保存成功|已存草稿|已保存为草稿)$/ : mode === 'scheduled' ? /^(定时发布成功|定时发布设置成功|设置定时发布成功|预约发布成功)$/
+            const roots = '[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],.arco-message,.byte-message,.ant-message,[class*="message-success"],.arco-form-message,.arco-form-item-message,.arco-notification-content';
+            const ok = mode === 'draft' ? /^(?:保存草稿成功|草稿保存成功|保存成功|已存草稿|已保存为草稿)$/ : mode === 'scheduled' ? /^(?:定时发布成功|定时发布设置成功|设置定时发布成功|预约发布成功|已成功设置定时发布)[！!。]?$/
                                             : /^(发布成功|提交成功|送审成功|已提交审核)$/;
-            const visible = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility === "visible";
-            const matching = () => [...document.querySelectorAll(roots)].filter(visible).map(e => [e,(e.innerText || '').trim()]).filter(pair => ok.test(pair[1]));
-            const audit = { previous: new WeakMap(), armed: false, receipt: '' };
+            const problem = /失败|错误|不符合|不支持|不允许|不能|不可|必须|至少|请先|请选择|请设置|请重新|请检查|请修改|请填写|请稍后|请完成|超出|不足|异常|违规|风险提示|已过期|已存在|重复提交|晚于|早于|上限|限制/;
+            const visible = e => e.isConnected && e.getClientRects().length > 0
+                && getComputedStyle(e).visibility === "visible" && !e.closest('[aria-hidden=true],[inert],[hidden]');
+            const audit = { previous: new WeakMap(), armed: false, receipt: '', issue: '', generic: '' };
             const scan = () => {
-                for (const [el,t] of matching()) {
-                    if (!audit.armed) audit.previous.set(el,t);
-                    if (audit.armed && audit.previous.get(el) !== t) audit.receipt ||= t;
+                for (const el of document.querySelectorAll(roots)) {
+                    if (!visible(el)) continue;
+                    const t = (el.innerText || '').replace(/\s+/g,' ').trim();
+                    if (!audit.armed) { audit.previous.set(el,t); continue; }
+                    if (!t || audit.previous.get(el) === t) continue;
+                    const negative = el.closest('.arco-message-error,.arco-message-warning,.ant-message-error,.byte-message-error');
+                    if (negative || problem.test(t)) {
+                        if (mode === 'scheduled' && t.length <= 180) audit.issue ||= t;
+                    } else if (ok.test(t)) audit.receipt ||= t;
+                    else if (/^(发布成功|提交成功|送审成功|已提交审核|提交审核成功)[！!。]?$/.test(t)) audit.generic ||= t;
                 }
             };
             scan();
@@ -1438,7 +1474,48 @@ class FanqieAutomator:
             window.__fpReceipt = audit;
         }""", mode)
 
-    def _submit_and_verify(self, page, editor_scope, confirm_btn, mode, timeout_ms):
+    def _wait_scheduled_receipt(self, page, editor_scope, scopes, timeout_ms):
+        deadline = time.monotonic() + timeout_ms / 1000
+        generic = ""
+        dialogs = None
+        while time.monotonic() < deadline:
+            if page.is_closed():
+                break
+            if self._stop_requested:
+                raise SubmissionUncertainError("确认后收到停止指令，结果待核对；请勿重复提交。")
+            receipt = ""
+            for scope in scopes:
+                try:
+                    state = scope.evaluate("""() => {
+                        const a = window.__fpReceipt;
+                        return a && {issue:a.issue,receipt:a.receipt,generic:a.generic};
+                    }""")
+                except Exception:
+                    continue  # Editor can navigate or close after confirmation.
+                if not state:
+                    continue
+                if state["issue"]:
+                    raise SubmissionUncertainError(f"官网提示「{state['issue']}」。尚未确认排期，请勿直接重试。")
+                generic = generic or state["generic"]
+                receipt = receipt or state["receipt"]
+            if receipt:
+                return
+            dialogs = self._snapshot_publish_dialogs(page, editor_scope)
+            other = [t[:60] for t, _, _ in (dialogs or []) if t and t not in self._PUBLISH_SETTINGS_TITLES]
+            if other and not re.search("正在|处理中|加载中|请稍候", other[0]):
+                raise SubmissionUncertainError(f"官网另弹出「{other[0]}」，未代点二次确认，请到官网核对。")
+            page.wait_for_timeout(120)
+        if generic:
+            detail = f"官网仅提示「{generic}」，没有定时成功回执"
+        elif page.is_closed():
+            detail = "编辑页已关闭，未收到定时回执"
+        elif any(t in self._PUBLISH_SETTINGS_TITLES for t, _, _ in (dialogs or [])):
+            detail = "「发布设置」仍然打开，未收到定时回执"
+        else:
+            detail = "发布设置已退出或页面已跳转，未收到定时回执"
+        raise SubmissionUncertainError(f"{detail}。请在章节管理核对时间，勿重复提交。")
+
+    def _submit_and_verify(self, page, editor_scope, confirm_btn, mode, timeout_ms, *, recheck=None):
         scopes = [page] if editor_scope is None or editor_scope is page else [editor_scope, page]
         try:
             confirm_btn.click(trial=True, timeout=1800)
@@ -1451,20 +1528,31 @@ class FanqieAutomator:
             with self._lock:
                 if self._stop_requested or not self._pause_event.is_set():
                     raise TaskStoppedError("确认发布前已收到停止或暂停，未提交。")
-                for scope in scopes:
-                    scope.evaluate("() => window.__fpReceipt?.arm()")
-                # Lock sequences Stop vs. dispatch. Atomic evaluate does not auto-wait for a disabled control.
-                clicked = confirm_btn.evaluate(r"""(el, mode) => {
+                if recheck:
+                    recheck()
+                # Pin the verified element; never silently retarget a replacement button.
+                button = confirm_btn.element_handle(timeout=800)
+                ready = button.evaluate(r"""(el, mode) => {
                     const name = (el.getAttribute('aria-label') || el.innerText || el.value || '').trim();
                     const allowed = mode === 'draft' ? /^(存草稿|保存草稿)$/ : /^(确认发布|确定发布|确认定时发布|确定定时发布|确认|确定)$/;
-                    if (!allowed.test(name)
-                        || !el.isConnected || !el.getClientRects().length ||
-                        el.closest('[disabled],[aria-disabled=true]') || getComputedStyle(el).visibility !== 'visible') return false;
-                    el.click();
-                    return true;
-                }""", mode, timeout=800)
-            if not clicked:
-                raise EditorNavigationError("确认按钮状态已变更；本章未提交。")
+                    return allowed.test(name) && el.isConnected && el.getClientRects().length > 0 &&
+                        !el.closest('[disabled],[aria-disabled=true],[inert],[hidden]') &&
+                        getComputedStyle(el).visibility === 'visible';
+                }""", mode)
+                if not ready:
+                    raise EditorNavigationError("确认按钮状态已变更；本章未提交。")
+                for scope in scopes:
+                    scope.evaluate("() => window.__fpReceipt?.arm()")
+                # One normal pointer sequence. Never attempt a second click on timeout.
+                button.click(timeout=1800, no_wait_after=True)
+            if mode == "scheduled":
+                self.emit_log("INFO", f"已点击一次「确认发布」，等待官网定时回执（最多 {timeout_ms / 1000:g} 秒），不自动重试。")
+                try:
+                    return self._wait_scheduled_receipt(page, editor_scope, scopes, timeout_ms)
+                except SubmissionUncertainError:
+                    raise
+                except Exception as exc:
+                    raise SubmissionUncertainError("确认后页面变化，未核实排期，请勿直接重试。") from exc
             deadline = time.monotonic() + max(timeout_ms / 1000, 2.0)
             while time.monotonic() < deadline:
                 for scope in scopes:
@@ -1741,19 +1829,27 @@ class FanqieAutomator:
             date_input, _ = self._find_first_visible(
                 page, ["input[type=date]"] + modal_cfg.get("schedule_date_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
-            self._fill_input_clean(date_input, pub_date)
-            date_input.blur()
+            self._fill_schedule_field(page, editor_scope or page, date_input, pub_date)
 
             time_input, _ = self._find_first_visible(
                 page, ["input[type=time]"] + modal_cfg.get("schedule_time_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
-            self._fill_input_clean(time_input, pub_time)
-            time_input.blur()
-            actual_date = date_input.input_value().strip().replace("/", "-")
-            actual_time = time_input.input_value().strip()
-            if actual_date != pub_date or actual_time not in (pub_time, pub_time + ":00"):
-                raise EditorNavigationError("定时日期或时间未能回读核对；本章未提交。")
-            self.emit_log("INFO", f"已填入定时发布时间：{pub_date} {pub_time}")
+            self._fill_schedule_field(page, editor_scope or page, time_input, pub_time)
+            after_submit_ms = int(timeouts.get("scheduled_receipt_wait", 15000))
+
+            def verify_schedule():
+                actual_date = date_input.input_value(timeout=1000).strip().replace("/", "-")
+                actual_time = time_input.input_value(timeout=1000).strip()
+                if (self._switch_state(sched_switch) is not True or actual_date != pub_date
+                        or actual_time not in (pub_time, pub_time + ":00")):
+                    raise EditorNavigationError(
+                        f"定时开关或日期时间回读不一致（目标 {pub_date} {pub_time}，"
+                        f"回读 {actual_date} {actual_time}）；本章未提交。"
+                    )
+
+            page.wait_for_timeout(350)
+            verify_schedule()
+            self.emit_log("INFO", f"已回读定时开关、日期和时间：{pub_date} {pub_time}")
 
             if teaser_keywords.strip():
                 try:
@@ -1770,10 +1866,11 @@ class FanqieAutomator:
         else:
             raise ValueError(f"不支持的操作模式：{mode}")
 
-        confirm_btn = _wait_visible(modal_loc.get_by_role("button", name=re.compile(
-            r"^\s*(确认发布|确定发布|确认定时发布|确定定时发布|确认|确定)\s*$")), page, modal_timeout)
-        if confirm_btn is None:
-            raise EditorNavigationError("未找到可核对的确认发布按钮；本章未提交。")
+        confirm_btn = modal_loc.get_by_role("button", name=re.compile(
+            r"^\s*(确认发布|确定发布|确认定时发布|确定定时发布|确认|确定)\s*$"))
+        if (_wait_visible(confirm_btn, page, modal_timeout) is None or confirm_btn.count() != 1
+                or confirm_btn.evaluate("el => !!el.closest('.arco-timepicker-container,.arco-picker-container')", timeout=800)):
+            raise EditorNavigationError("未找到唯一的确认发布按钮；本章未提交。")
         self._check_control()
         if verify_text is not None:
             verify_text()
@@ -1784,14 +1881,20 @@ class FanqieAutomator:
             raise EditorNavigationError("发布设置在核对后发生变化；本章未提交。")
 
         if dry_run:
-            confirm_btn.scroll_into_view_if_needed(timeout=modal_timeout)
+            try:
+                confirm_btn.click(trial=True, timeout=min(modal_timeout, 1800))
+            except Exception as exc:
+                raise EditorNavigationError("确认发布按钮不可点击，试跑未通过；本章未提交。") from exc
+            if mode == "scheduled":
+                verify_schedule()
             self.emit_log(
                 "SUCCESS",
                 f"【试跑模式】《{chapter.get('title', '')}》已核对发布设置，未点击确认发布。",
             )
             return "dry_run"
 
-        self._submit_and_verify(page, editor_scope, confirm_btn, mode, after_submit_ms)
+        self._submit_and_verify(page, editor_scope, confirm_btn, mode, after_submit_ms,
+                                recheck=verify_schedule if mode == "scheduled" else None)
         self.emit_log("SUCCESS", f"《{chapter.get('title', '')}》收到本次平台提交回执。")
         return "success"
 
@@ -1963,6 +2066,32 @@ class FanqieAutomator:
             allow_full_check=allow_full_check,
         )
 
+    def _read_back_draft(self, context, book, draft, draft_cfg):
+        """One fresh list view only. Missing rows never establish success."""
+        probe = None
+        try:
+            if self._stop_requested or not self._pause_event.is_set():
+                return "已停止，未执行列表复核。"
+            probe = context.new_page()
+            probe.set_default_timeout(2200)
+            book_id, name = str(book["fanqie_book_id"]), book["book_name"]
+            probe.goto(book["writer_url"], wait_until="domcontentloaded", timeout=8000)
+            panel, require_evidence = _open_verified_drafts(probe, book_id, draft_cfg, book_name=name)
+            rows = _wait_draft_rows(probe, panel, draft_cfg, require_evidence, book_id=book_id, book_name=name)
+            matches = [r for r, _ in rows if r["draft_id"] == draft["draft_id"]
+                       and catalog.draft_title_parts(r["title"]) == catalog.draft_title_parts(draft["title"])]
+            if len(matches) == 1:
+                return "刷新后该章仍在草稿箱，未确认定时成功。"
+            return "草稿箱首屏未唯一匹配原稿；不据此判断发布成功。"
+        except Exception:
+            return "草稿列表复核未完成，需到官网查看章节管理。"
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
     def _process_existing_draft(
         self,
         page: Any,
@@ -2035,11 +2164,18 @@ class FanqieAutomator:
                 if expected_num is not None and actual_num != expected_num:
                     continue
                 self._verify_anti_mixup(candidate, book, selectors, stage_label="草稿定时发布前", editor_scope=editor)
-                return self._complete_publish_modal(
-                    page=candidate, book=book, chapter=draft, mode="scheduled",
-                    dry_run=dry_run, teaser_keywords=teaser_keywords, selectors=selectors, editor_scope=editor,
-                    allow_full_check=allow_full_check,
-                )
+                try:
+                    return self._complete_publish_modal(
+                        page=candidate, book=book, chapter=draft, mode="scheduled",
+                        dry_run=dry_run, teaser_keywords=teaser_keywords, selectors=selectors, editor_scope=editor,
+                        allow_full_check=allow_full_check,
+                    )
+                except SubmissionUncertainError as exc:
+                    if dry_run or self._stop_requested:
+                        raise
+                    self.emit_log("INFO", "未取得明确回执，只读复核草稿箱，不重新打开编辑器或提交。")
+                    detail = self._read_back_draft(page.context, book, draft, draft_cfg)
+                    raise SubmissionUncertainError(f"{exc} {detail}") from exc
             page.wait_for_timeout(180)
         raise EditorNavigationError("点击「编辑」后未核对到对应草稿的章号、标题或正文区；本章未提交。")
 
@@ -2196,7 +2332,8 @@ class FanqieAutomator:
                         self._status.state = "completed"
                 self.emit_log(
                     "WARN" if self._status.failed else "SUCCESS",
-                    f"草稿箱定时发布结束：成功 {self._status.succeeded} 篇，失败 {self._status.failed} 篇。",
+                    (f"草稿试跑结束：通过 {self._status.succeeded} 篇，未提交；正式发布仍需官网回执。"
+                     if dry_run else f"草稿箱定时发布结束：成功 {self._status.succeeded} 篇，失败 {self._status.failed} 篇。"),
                 )
             except TaskStoppedError:
                 with self._lock:

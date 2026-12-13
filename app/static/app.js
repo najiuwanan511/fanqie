@@ -61,7 +61,7 @@ function updateKpiStrip(taskStatus = null) {
     const label = STATE_LABELS[taskStatus.state] || taskStatus.state;
     $("#kpi-task-state").textContent = label;
     $("#kpi-task-sub").textContent = taskStatus.total
-      ? `进度 ${taskStatus.completed}/${taskStatus.total}（成功 ${taskStatus.succeeded}，失败 ${taskStatus.failed}）`
+      ? `进度 ${taskStatus.completed}/${taskStatus.total}（${taskStatus.dry_run ? '试跑通过' : '成功'} ${taskStatus.succeeded}，失败 ${taskStatus.failed}）`
       : "试跑模式默认开启以保护账号";
   }
 }
@@ -999,7 +999,7 @@ async function pollStatus() {
     updateKpiStrip(st);
 
     $("#progress-fill").style.width = `${st.progress_percent || 0}%`;
-    $("#progress-counts").textContent = `${st.completed} / ${st.total}（成功 ${st.succeeded}，失败 ${st.failed}）`;
+    $("#progress-counts").textContent = `${st.completed} / ${st.total}（${st.dry_run ? '试跑通过' : '成功'} ${st.succeeded}，失败 ${st.failed}）`;
     $("#progress-text").textContent = st.current_chapter
       ? `当前处理：第 ${st.current_chapter} 章《${st.current_title}》`
       : "等待开始任务";

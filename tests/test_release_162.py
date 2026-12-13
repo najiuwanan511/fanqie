@@ -22,14 +22,14 @@ class TestUpdater(unittest.TestCase):
         payload = self.asset(b"sample")
         self.assertEqual(updater.installable_release(payload, "1.6.9").version, "1.6.10")
         self.assertIsNone(updater.installable_release(payload, "1.6.10"))
-        self.assertIsNone(updater.installable_release({**payload, "prerelease": True}))
+        self.assertIsNone(updater.installable_release({**payload, "prerelease": True}, "1.6.9"))
         payload["assets"][0]["browser_download_url"] = "https://example.org/app.msi"
         with self.assertRaises(ValueError):
-            updater.installable_release(payload)
+            updater.installable_release(payload, "1.6.9")
 
     def test_verified_download_leaves_existing_file_on_bad_digest(self):
         data = b"fixture installer"
-        release = updater.installable_release(self.asset(data))
+        release = updater.installable_release(self.asset(data), "1.6.9")
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / release.filename
             with patch.object(updater, "_open", return_value=io.BytesIO(data)):
