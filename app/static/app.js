@@ -6,6 +6,8 @@ const state = {
   selectedNums: new Set(),
   scheduleMap: {},
   drafts: [],
+  draftFetch: {},
+  draftToastSeen: {},
   selectedDraftIds: new Set(),
   draftScheduleMap: {},
   lastLogSeq: 0,
@@ -175,20 +177,25 @@ async function loadBooks() {
   const selects = [$("#active-book-select"), $("#draft-book-select")];
   selects.forEach((select) => {
     select.innerHTML = "";
-    select.disabled = selectable.length === 0;
+    select.disabled = false;
     if (selectable.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
       opt.textContent = "— 暂无已确认可新建章节的作品 —";
       select.appendChild(opt);
-    } else {
-      selectable.forEach((b) => {
-        const opt = document.createElement("option");
-        opt.value = b.id;
-        opt.textContent = `${b.book_name}（${publishedLabel(b)}）`;
-        select.appendChild(opt);
-      });
     }
+    selectable.forEach((b) => {
+      const opt = document.createElement("option");
+      opt.value = b.id;
+      opt.textContent = b.book_name + "（" + publishedLabel(b) + "）";
+      select.appendChild(opt);
+    });
+    state.books.filter((b) => b.can_create_chapter == null).forEach((b) => {
+      const opt = document.createElement("option");
+      opt.disabled = true;
+      opt.textContent = b.book_name + "（待核对，可重新同步）";
+      select.appendChild(opt);
+    });
   });
 
   if (selectable.length === 0) {
@@ -388,6 +395,7 @@ async function loadCachedDrafts(bookId) {
     const data = await apiFetch(`/api/books/${bookId}/drafts`);
     if (state.activeBookId !== bookId) return;
     state.drafts = data.drafts || [];
+    $("#btn-fetch-drafts").disabled = state.draftFetch[bookId]?.state === "running";
     state.draftScheduleMap = {};
     state.selectedDraftIds.clear();
     state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
@@ -402,7 +410,13 @@ $("#btn-fetch-drafts").addEventListener("click", async () => {
     return;
   }
   try {
-    const data = await apiFetch(`/api/books/${state.activeBookId}/drafts/fetch`, { method: "POST" });
+    const bookId = state.activeBookId;
+    const data = await apiFetch("/api/books/" + encodeURIComponent(bookId) + "/drafts/fetch", { method: "POST" });
+    state.draftFetch[bookId] = { state: "running", message: "正在读取番茄草稿箱…" };
+    if (state.activeBookId === bookId) {
+      $("#btn-fetch-drafts").disabled = true;
+      resetDraftSelection();
+    }
     showToast(data.message || "正在拉取草稿箱...", "info");
   } catch (err) {
     showToast(err.message, "error");
@@ -414,7 +428,9 @@ function renderDraftTable() {
   $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
 
   if (state.drafts.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱</td></tr>`;
+    const status = state.draftFetch[state.activeBookId];
+    const message = status?.message || "点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱";
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">' + escapeHtml(message) + '</td></tr>';
     $("#chk-draft-master").checked = false;
     return;
   }
@@ -426,7 +442,7 @@ function renderDraftTable() {
       return `
         <tr>
           <td><input type="checkbox" class="chk-draft" data-id="${escapeHtml(d.draft_id)}" ${checked} /></td>
-          <td>第 ${d.chapter_num} 章</td>
+          <td>${d.chapter_num == null ? "—" : "第 " + escapeHtml(String(d.chapter_num)) + " 章"}</td>
           <td>${escapeHtml(d.title)}</td>
           <td>${d.word_count || "—"}</td>
           <td>${sched ? escapeHtml(sched.publish_date) : "—"}</td>
@@ -918,6 +934,7 @@ const STATE_LABELS = {
   completed: "已完成",
   error: "异常终止",
   alarm: "防发串报警",
+  uncertain: "待核对，请勿重试",
 };
 
 let prevTaskState = "idle";
@@ -944,11 +961,15 @@ async function pollStatus() {
       showToast("书籍列表已同步更新！", "success");
     }
 
-    if (st.draft_sync_version && st.draft_sync_version !== state.lastDraftSyncVersion) {
-      state.lastDraftSyncVersion = st.draft_sync_version;
-      if (state.activeBookId) {
-        await loadCachedDrafts(state.activeBookId);
-        showToast("草稿箱文章已拉取完成！", "success");
+    state.draftFetch = st.draft_fetch || {};
+    const activeDraftBook = state.activeBookId;
+    const draftStatus = state.draftFetch[activeDraftBook];
+    $("#btn-fetch-drafts").disabled = draftStatus?.state === "running";
+    if (draftStatus?.version && state.draftToastSeen[activeDraftBook] !== draftStatus.version) {
+      state.draftToastSeen[activeDraftBook] = draftStatus.version;
+      await loadCachedDrafts(activeDraftBook);
+      if (state.activeBookId === activeDraftBook) {
+        showToast(draftStatus.message, draftStatus.state === "error" ? "error" : draftStatus.state === "success" ? "success" : "info");
       }
     }
 
@@ -982,7 +1003,7 @@ async function pollStatus() {
     $("#btn-resume-task").disabled = !isPaused;
     $("#btn-stop-task").disabled = !(isRunning || isPaused);
 
-    if (st.state === "alarm" && st.alarm_message) {
+    if (["alarm", "uncertain", "error"].includes(st.state) && st.alarm_message) {
       $("#alarm-text").textContent = st.alarm_message;
       $("#alarm-banner").classList.remove("hidden");
     }

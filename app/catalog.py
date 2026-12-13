@@ -78,7 +78,9 @@ def merge_drafts(rows):
         key = (number, title)
         index = by_id.get(draft_id, by_url.get(url) if url else None)
         if index is None:
-            candidates = fingerprints.get(key, [])
+            # Fingerprints can identify duplicate views, never override two distinct real draft IDs.
+            candidates = [i for i in fingerprints.get(key, [])
+                          if not (draft_id.isdigit() and str(result[i]["draft_id"]).isdigit() and draft_id != result[i]["draft_id"])]
             exact = [i for i in candidates if result[i]["word_count"] == words]
             compatible = [i for i in candidates if not result[i]["word_count"] or not words]
             index = exact[0] if exact else compatible[0] if len(compatible) == 1 else None

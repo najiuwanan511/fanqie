@@ -61,7 +61,7 @@ class TestBrowserFixture(unittest.TestCase):
                 <div class='pagination-total'>共 150 条</div>""",
             "/main/writer/chapter-manage/987654": "<button disabled>新建章节</button><p>已发布 0 章</p>",
             "/main/writer/publish/123456": "<header><span class='book-name'>本地测试小说</span></header><iframe src='/editor-form'></iframe>",
-            "/editor-form": "<textarea aria-label='标题'></textarea><textarea placeholder='正文'></textarea><button onclick='window.sent=true'>存草稿</button>",
+            "/editor-form": "<input aria-label='章号'><textarea aria-label='标题'></textarea><textarea placeholder='正文'></textarea><button onclick='window.sent=true'>存草稿</button>",
             "/drafts": """<table><tbody><tr><td>第113章 遗迹入口</td><td>3277</td><td><button>编辑</button></td></tr>
                 <tr style='display:none'><td>第999章 隐藏样本</td><td>3277</td></tr></tbody></table>""",
         }
@@ -89,7 +89,8 @@ class TestBrowserFixture(unittest.TestCase):
             _extract_drafts_from_dom(page, found)
             self.assertEqual([d["draft_id"] for d in catalog.merge_drafts(found.values())], ["654321"])
             config = {"navigation":{"new_chapter_button":["button:has-text('新建章节')"]},
-                      "editor":{"chapter_title_input":["textarea[aria-label='标题']"], "content_editor":["textarea[placeholder='正文']"],
+                      "editor":{"chapter_number_input":["input[aria-label='章号']"],
+                                "chapter_title_input":["textarea[aria-label='标题']"], "content_editor":["textarea[placeholder='正文']"],
                                 "save_draft_button":["button:has-text('存草稿')"]},
                       "anti_mixup":{"book_title_selectors":["header .book-name"]}}
             chapter = {"chapter_num":11, "title":"本地标题", "content":"模拟正文。"}

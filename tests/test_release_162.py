@@ -89,8 +89,8 @@ class TestDraftRevision(unittest.TestCase):
             context.route("**/*", route)
             page = context.new_page()
             self.assertEqual(_probe_book_chapters(page, book, config), (True, 168))
-            panel = _open_verified_drafts(page, book["fanqie_book_id"], config["draft_box"])
-            rows = _verified_draft_rows(panel, config["draft_box"])
+            panel, require_evidence = _open_verified_drafts(page, book["fanqie_book_id"], config["draft_box"])
+            rows = _verified_draft_rows(panel, config["draft_box"], require_row_evidence=require_evidence)
             self.assertEqual([(d["draft_id"],d["chapter_num"]) for d, _ in rows], [("234569",170)])
             draft = {**rows[0][0], "publish_date":"2026-12-14","publish_time":"00:01"}
             worker = FanqieAutomator()

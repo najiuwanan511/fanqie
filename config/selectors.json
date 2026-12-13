@@ -60,7 +60,8 @@
       "input[placeholder*='章号']",
       ".chapter-num input",
       "[class*='chapter-index'] input",
-      "div:has-text('第') >> input >> nth=0"
+      "input[aria-label*='章号']",
+      "input[aria-label*='章节序号']"
     ],
     "chapter_title_input": [
       "input[placeholder*='请输入章节名称']",
@@ -79,12 +80,10 @@
     ],
     "content_editor": [
       ".ProseMirror[contenteditable='true']",
-      "[contenteditable='true'][class*='editor']",
-      "[contenteditable='true'][role='textbox']",
       "[contenteditable='true'][data-placeholder*='正文']",
-      "[contenteditable='true']",
+      "[contenteditable='true'][aria-label*='正文']",
       "textarea[placeholder*='正文']",
-      "textarea[placeholder*='请输入']"
+      "textarea[aria-label*='正文']"
     ],
     "save_draft_button": [
       "button:has-text('存草稿')",

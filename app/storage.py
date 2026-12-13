@@ -300,8 +300,8 @@ def get_selectors() -> Dict[str, Any]:
     ensure_dirs()
     saved = _read_json(SELECTORS_FILE, {})
     defaults = _read_json(BUNDLED_SELECTORS_FILE, {})
-    # 原用户自定义优先，但旧配置也得到新版本的标题/正文定位兜底。
-    for field in ("chapter_title_input", "content_editor"):
+    # 原用户自定义优先；旧配置也补充当前版本的三栏定位。
+    for field in ("chapter_number_input", "chapter_title_input", "content_editor"):
         editor = saved.setdefault("editor", {})
         if isinstance(editor, dict) and isinstance(editor.get(field, []), list):
             editor[field] = list(dict.fromkeys(editor.get(field, []) + defaults.get("editor", {}).get(field, [])))
