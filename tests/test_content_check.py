@@ -2,8 +2,9 @@
 import copy
 import os
 import unittest
+from unittest.mock import patch
 
-from app.automator import EditorNavigationError, FanqieAutomator
+from app.automator import EditorNavigationError, FanqieAutomator, TaskStoppedError
 from test_release_163 import BOOK, CONFIG
 
 
@@ -49,8 +50,9 @@ class TestContentCheck(unittest.TestCase):
           <button onclick="checking.showModal()">下一步</button>
           <button onclick="window.full+=100">全面检测</button>""" + check + SETTINGS)
 
-    def run_modal(self, **kwargs):
-        return FanqieAutomator()._complete_publish_modal(self.page, BOOK, CHAPTER, "scheduled", True, "", self.cfg, **kwargs)
+    def run_modal(self, automator=None, **kwargs):
+        bot = automator or FanqieAutomator()
+        return bot._complete_publish_modal(self.page, BOOK, CHAPTER, "scheduled", True, "", self.cfg, **kwargs)
 
     def counts(self):
         return self.page.evaluate("[window.full,window.basic,window.submits]")
@@ -68,6 +70,39 @@ class TestContentCheck(unittest.TestCase):
         self.assertEqual(self.page.locator("input[type=date]").input_value(), "2099-12-14")
         self.assertEqual(self.page.locator("input[type=time]").input_value(), "00:01")
 
+    def test_full_check_dialog_detaches_between_reads(self):
+        """Site unmounts the visible check dialog before a second locator call."""
+        from playwright.sync_api import Locator
+
+        self.prepare(action="")
+        is_visible, evaluate_all = Locator.is_visible, Locator.evaluate_all
+        removed = []
+
+        def transition():
+            if not removed and self.page.evaluate("window.full === 1"):
+                self.page.evaluate(
+                    "const next = settings; checking.remove(); next.remove(); "
+                    "setTimeout(() => { document.body.append(next); next.showModal(); }, 950)"
+                )
+                removed.append(True)
+
+        def old_read(locator, *args, **kwargs):
+            result = is_visible(locator, *args, **kwargs)
+            if result and ".arco-modal, .byte-modal, .ant-modal" in str(locator):
+                transition()
+            return result
+
+        def snapshot_read(locator, *args, **kwargs):
+            result = evaluate_all(locator, *args, **kwargs)
+            if ".arco-modal, .byte-modal, .ant-modal" in str(locator):
+                transition()
+            return result
+
+        with patch.object(Locator, "is_visible", old_read), patch.object(Locator, "evaluate_all", snapshot_read):
+            self.assertEqual(self.run_modal(allow_full_check=True), "dry_run")
+        self.assertEqual(removed, [True])
+        self.assertEqual(self.counts(), [1, 0, 0])
+
     def test_full_check_never_falls_back_to_basic(self):
         self.prepare(attr="disabled")
         with self.assertRaisesRegex(EditorNavigationError, "全面检测.*不可用"):
@@ -76,7 +111,7 @@ class TestContentCheck(unittest.TestCase):
 
     def test_content_check_timeout_does_not_repeat_full_click(self):
         self.prepare(action="")
-        with self.assertRaisesRegex(EditorNavigationError, "已请求全面检测.*未出现发布设置"):
+        with self.assertRaisesRegex(EditorNavigationError, "已请求全面检测.*未出现唯一的发布设置.*未提交"):
             self.run_modal(allow_full_check=True)
         self.assertEqual(self.counts(), [1, 0, 0])
 
@@ -85,3 +120,84 @@ class TestContentCheck(unittest.TestCase):
         with self.assertRaisesRegex(EditorNavigationError, "官网拦截示例"):
             self.run_modal(allow_full_check=True)
         self.assertEqual(self.counts(), [0, 0, 0])
+
+
+    def test_spinner_and_overlap_wait_for_single_rebuilt_settings(self):
+        self.prepare(action=(
+            "checking.close(); checking.remove(); "
+            "const spinner = document.createElement('div'); spinner.setAttribute('role','dialog'); "
+            "spinner.innerHTML = '<h1>正在检测</h1>'; document.body.append(spinner); "
+            "const next = settings.cloneNode(true); settings.remove(); document.body.append(next); "
+            "setTimeout(() => next.show(), 300); setTimeout(() => spinner.remove(), 1050)"
+        ))
+        self.assertEqual(self.run_modal(allow_full_check=True), "dry_run")
+        self.assertEqual(self.counts(), [1, 0, 0])
+        self.assertEqual(self.page.locator("input[type=time]").input_value(), "00:01")
+
+    def test_multiple_publish_settings_wait_then_stop(self):
+        self.prepare(action=(
+            "checking.remove(); settings.show(); const duplicate = settings.cloneNode(true); "
+            "duplicate.id='duplicate'; document.body.append(duplicate)"
+        ))
+        with self.assertRaisesRegex(EditorNavigationError, "发布设置、发布设置.*未提交"):
+            self.run_modal(allow_full_check=True)
+        self.assertEqual(self.counts(), [1, 0, 0])
+        self.assertEqual(self.page.locator("#settings input[type=date]").input_value(), "")
+
+    def test_duplicate_detection_does_not_consume_a_check(self):
+        self.prepare()
+        self.page.evaluate("""() => {
+            checking.show();
+            const duplicate = checking.cloneNode(true);
+            duplicate.id = 'duplicate-check';
+            document.body.append(duplicate);
+        }""")
+        with self.assertRaisesRegex(EditorNavigationError, "请选择内容检测方式、请选择内容检测方式.*未提交"):
+            self.run_modal(allow_full_check=True)
+        self.assertEqual(self.counts(), [0, 0, 0])
+
+    def test_stop_during_detection_wait_never_confirms(self):
+        self.prepare(action="checking.remove(); setTimeout(() => settings.show(), 450)")
+        bot = FanqieAutomator()
+        log = bot.emit_log
+
+        def stop_after_full(level, message):
+            log(level, message)
+            if "已按本次授权请求" in message:
+                bot.stop()
+
+        with patch.object(bot, "emit_log", stop_after_full):
+            with self.assertRaises(TaskStoppedError):
+                self.run_modal(automator=bot, allow_full_check=True)
+        self.assertEqual(self.counts(), [1, 0, 0])
+        self.assertEqual(self.page.locator("input[type=date]").input_value(), "")
+
+    def test_detection_in_editor_frame_settings_in_parent(self):
+        self.page.set_content(
+            "<script>window.submits=0;</script><iframe title=editor></iframe>" + SETTINGS
+        )
+        inner = self.page.locator("iframe").element_handle().content_frame()
+        inner.set_content(
+            "<script>window.full=0;window.basic=0;</script>"
+            "<button onclick='checking.showModal()'>下一步</button>"
+            + CHECK.replace("FULL_ATTR", "").replace(
+                "FULL_ACTION", "checking.remove(); setTimeout(() => parent.settings.showModal(), 700)"
+            )
+        )
+        self.assertEqual(self.run_modal(allow_full_check=True, editor_scope=inner), "dry_run")
+        self.assertEqual(inner.evaluate("[window.full,window.basic]"), [1, 0])
+        self.assertEqual(self.page.evaluate("window.submits"), 0)
+
+    def test_replaced_settings_after_readback_stops(self):
+        self.prepare()
+
+        def replace_settings():
+            self.page.evaluate("""() => {
+                const next = settings.cloneNode(true);
+                settings.remove();
+                document.body.append(next);
+            }""")
+
+        with self.assertRaisesRegex(EditorNavigationError, "发布设置在核对后发生变化.*未提交"):
+            self.run_modal(allow_full_check=True, verify_text=replace_settings)
+        self.assertEqual(self.counts(), [1, 0, 0])

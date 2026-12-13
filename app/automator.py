@@ -1486,90 +1486,142 @@ class FanqieAutomator:
                 except Exception:
                     pass
 
-    @staticmethod
-    def _publish_dialogs(page, editor_scope):
+    _PUBLISH_DIALOG_SELECTOR = "[role='dialog'], [aria-modal='true'], dialog, .arco-modal, .byte-modal, .ant-modal"
+    _PUBLISH_SETTINGS_TITLES = {"发布设置", "定时发布设置"}
+    _CONTENT_CHECK_TITLE = "请选择内容检测方式"
+
+    @classmethod
+    def _snapshot_publish_dialogs(cls, page, editor_scope):
+        """Read visibility/title in one browser turn; never resolve a live nth() between reads."""
+        from playwright.sync_api import Error as PlaywrightError
+
         scopes = [page] if editor_scope is None or editor_scope is page else [editor_scope, page]
+        result = []
         for scope in scopes:
-            for dialog in scope.locator("[role='dialog'], [aria-modal='true'], dialog, .arco-modal, .byte-modal, .ant-modal").all():
-                if dialog.is_visible() and not dialog.evaluate(
-                    "el => !!el.closest('[hidden],[aria-hidden=true],[inert]')", timeout=600
-                ):
-                    yield dialog
-
-    @staticmethod
-    def _publish_dialog_title(dialog):
-        title = dialog.get_attribute("aria-label", timeout=600)
-        if not title:
-            heading = _first_visible(dialog.locator(
-                "h1,h2,h3,h4,[role='heading'],.arco-modal-title,.byte-modal-title,.ant-modal-title"))
-            title = heading.inner_text(timeout=600) if heading is not None else ""
-        return re.sub(r"\s+", " ", title or "").strip()
-
-    @staticmethod
-    def _find_publish_dialog(page, editor_scope, modal_cfg):
-        dialogs = [d for d in FanqieAutomator._publish_dialogs(page, editor_scope)
-                   if FanqieAutomator._publish_dialog_title(d) in {"发布设置", "定时发布设置"}]
-        return dialogs[0] if len(dialogs) == 1 else None
-
-    def _find_content_check_dialog(self, page, editor_scope):
-        matches = [d for d in self._publish_dialogs(page, editor_scope)
-                   if self._publish_dialog_title(d) == "请选择内容检测方式"]
-        if len(matches) > 1:
-            raise EditorNavigationError("站点显示多个内容检测弹窗，已停止；本章未提交。")
-        return matches[0] if matches else None
-
-    def _wait_publish_settings(self, page, editor_scope, modal_cfg, *, el_timeout,
-                               modal_timeout, check_timeout, allow_full_check):
-        checking = self._find_content_check_dialog(page, editor_scope)
-        modal = self._find_publish_dialog(page, editor_scope, modal_cfg)
-        if modal is not None and checking is None:
-            return modal
-        if checking is None and not list(self._publish_dialogs(page, editor_scope)):
-            scope = editor_scope or page
-            next_step = re.compile(r"^\s*(?:下一步|发布设置|定时发布设置)\s*$")
-            entry = scope.get_by_role("button", name=next_step).or_(scope.get_by_role("link", name=next_step))
             try:
-                btn = _wait_visible(entry, page, el_timeout)
-                if btn is None:
-                    raise RuntimeError("发布设置入口不可见")
-                self._check_control()
-                btn.click(timeout=el_timeout)
-            except TaskStoppedError:
-                raise
-            except Exception as exc:
-                raise EditorNavigationError("已进入核对过的编辑页，但没有可靠的「下一步／发布设置」入口；本章未提交。") from exc
-            self.emit_log("INFO", "已点击「下一步」，等待官网内容检测或发布设置…")
+                dialogs = scope.locator(cls._PUBLISH_DIALOG_SELECTOR).evaluate_all(r"""(els, selector) => {
+                    const marker = 'data-fp-publish-dialog';
+                    const store = window.__fpPublishDialogs ??= new WeakMap();
+                    const visible = el => el.isConnected && el.getClientRects().length > 0
+                        && getComputedStyle(el).visibility === 'visible'
+                        && !el.closest('[hidden],[aria-hidden=true],[inert],dialog:not([open])');
+                    const headingSelector = 'h1,h2,h3,h4,[role=heading],.arco-modal-title,.byte-modal-title,.ant-modal-title';
+                    const clean = text => (text || '').replace(/\s+/g, ' ').trim();
+                    const candidates = els.filter(visible).map(el => {
+                        const label = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/)
+                            .map(id => el.ownerDocument.getElementById(id)?.textContent || '').join(' ');
+                        const heading = [...el.querySelectorAll(headingSelector)]
+                            .find(node => node.closest(selector) === el && visible(node));
+                        return {el, title: clean(el.getAttribute('aria-label')) || clean(label) || clean(heading?.innerText)};
+                    });
+                    return candidates.filter(({el, title}) => !candidates.some(other => other.el !== el &&
+                        ((!title && other.title && (el.contains(other.el) || other.el.contains(el))) ||
+                         (title && title === other.title && other.el.contains(el)))))
+                        .map(({el, title}) => {
+                            // Bind to this element/title, not a position that could now be another dialog.
+                            let binding = store.get(el);
+                            if (!binding || binding.title !== title || el.getAttribute(marker) !== binding.id) {
+                                const bytes = crypto.getRandomValues(new Uint8Array(16));
+                                const id = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+                                binding = {id, title};
+                                store.set(el, binding);
+                            }
+                            // A site may clone markup; never let a copied attribute inherit an identity.
+                            if (el.getAttribute(marker) !== binding.id) el.setAttribute(marker, binding.id);
+                            return binding;
+                        });
+                }""", cls._PUBLISH_DIALOG_SELECTOR)
+            except PlaywrightError as exc:
+                if page.is_closed():
+                    raise EditorNavigationError("编辑页面已关闭；本章未提交。") from exc
+                if any(word in str(exc).lower() for word in (
+                    "execution context was destroyed", "cannot find context",
+                    "context is not available", "frame was detached", "frame has been detached",
+                )):
+                    # Restore no partial result: another scope may be showing a conflicting dialog.
+                    return None
+                raise EditorNavigationError("读取官网发布弹窗失败；本章未提交。") from exc
 
+            for item in dialogs:
+                dialog_id = item["id"]
+                marker = f'[data-fp-publish-dialog="{dialog_id}"]'
+                visible = ":visible:not(:is([hidden],[aria-hidden=true],[inert],dialog:not([open]),"                           "[hidden] *,[aria-hidden=true] *,[inert] *,dialog:not([open]) *))"
+                locator = scope.locator(f":is({cls._PUBLISH_DIALOG_SELECTOR}){marker}{visible}")
+                result.append((item["title"], locator, dialog_id))
+        return result
+
+    def _wait_publish_settings(self, page, editor_scope, *, el_timeout,
+                               modal_timeout, check_timeout, allow_full_check):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        inspect_entry = True
         requested = False
+        titles = []
         deadline = time.monotonic() + modal_timeout / 1000
         while time.monotonic() < deadline:
             self._check_control()
-            checking = self._find_content_check_dialog(page, editor_scope)
-            if checking is not None and not requested:
-                if not allow_full_check:
-                    raise EditorNavigationError("官网要求先选择内容检测方式。请勾选「允许全面检测」后重试；本章未提交。")
-                full = checking.get_by_role("button", name="全面检测", exact=True)
-                if full.count() != 1 or not full.is_visible() or not full.is_enabled():
-                    raise EditorNavigationError("官网的「全面检测」当前不可用，请核对检测次数；本章未提交。")
-                self._check_control()
-                try:
-                    full.click(timeout=el_timeout)
-                except Exception as exc:
-                    raise EditorNavigationError("点击「全面检测」后状态不明确，请到官网核对；本章未提交。") from exc
-                requested = True
-                deadline = time.monotonic() + check_timeout / 1000
-                self.emit_log("INFO", "已按本次授权请求「全面检测」，等待官网返回发布设置…")
-            elif checking is None:
-                modal = self._find_publish_dialog(page, editor_scope, modal_cfg)
-                if modal is not None:
-                    return modal
+            dialogs = self._snapshot_publish_dialogs(page, editor_scope)
+            if dialogs is None:
+                page.wait_for_timeout(150)
+                continue
+            titles = [title for title, _, _ in dialogs]
+            if inspect_entry:
+                inspect_entry = False
+                if not dialogs:
+                    scope = editor_scope or page
+                    next_step = re.compile(r"^\s*(?:下一步|发布设置|定时发布设置)\s*$")
+                    entry = scope.get_by_role("button", name=next_step).or_(scope.get_by_role("link", name=next_step))
+                    try:
+                        btn = _wait_visible(entry, page, el_timeout)
+                        if btn is None:
+                            raise RuntimeError("发布设置入口不可见")
+                        self._check_control()
+                        btn.click(timeout=el_timeout)
+                    except TaskStoppedError:
+                        raise
+                    except Exception as exc:
+                        raise EditorNavigationError("已进入核对过的编辑页，但没有可靠的「下一步／发布设置」入口；本章未提交。") from exc
+                    self.emit_log("INFO", "已点击「下一步」，等待官网内容检测或发布设置…")
+                    deadline = time.monotonic() + modal_timeout / 1000
+                    continue
+
+            # Wait out the gap, spinner, or overlap during transitions. Never use a
+            # known-looking dialog while a second (known or unknown) one is visible.
+            if len(dialogs) == 1:
+                title, dialog, dialog_id = dialogs[0]
+                if title in self._PUBLISH_SETTINGS_TITLES:
+                    self._check_control()
+                    return dialog, dialog_id
+                if title == self._CONTENT_CHECK_TITLE and not requested:
+                    if not allow_full_check:
+                        raise EditorNavigationError("官网要求先选择内容检测方式。请勾选「允许全面检测」后重试；本章未提交。")
+                    full = dialog.get_by_role("button", name="全面检测", exact=True)
+                    if full.count() != 1 or not full.is_visible():
+                        page.wait_for_timeout(150)
+                        continue
+                    try:
+                        enabled = full.is_enabled(timeout=250)
+                    except PlaywrightTimeoutError:
+                        page.wait_for_timeout(150)
+                        continue
+                    if not enabled:
+                        raise EditorNavigationError("官网的「全面检测」当前不可用，请核对检测次数；本章未提交。")
+                    self._check_control()
+                    # Once dispatch is attempted, never retry or switch to basic detection.
+                    requested = True
+                    try:
+                        full.click(timeout=el_timeout)
+                    except Exception as exc:
+                        raise EditorNavigationError("点击「全面检测」后状态不明确，请到官网核对；本章未提交。") from exc
+                    deadline = time.monotonic() + check_timeout / 1000
+                    self.emit_log("INFO", "已按本次授权请求「全面检测」，等待官网返回发布设置…")
             page.wait_for_timeout(150)
 
-        titles = list(dict.fromkeys(self._publish_dialog_title(d) for d in self._publish_dialogs(page, editor_scope)))
-        title_info = "、".join(t[:80] for t in titles if t)
-        detail = f"当前官网弹窗：{title_info}。" if title_info else ""
+        self._check_control()
+        title_info = "、".join(title[:80] or "未命名弹窗" for title in titles[:5])
+        detail = f"当前可见弹窗：{title_info}。" if title_info else ""
         if requested:
-            raise EditorNavigationError(f"已请求全面检测，但未出现发布设置。{detail}请到官网核对检测结果；本章未提交。")
+            raise EditorNavigationError(f"已请求全面检测，等待 {check_timeout / 1000:g} 秒仍未出现唯一的发布设置。{detail}请到官网核对检测结果；本章未提交。")
         raise EditorNavigationError(f"未识别到独立的「发布设置」弹窗。{detail}本章未提交。")
 
     def _set_ai_declaration(self, page, modal, use_ai, timeout_ms):
@@ -1662,8 +1714,8 @@ class FanqieAutomator:
         modal_cfg = selectors.get("publish_modal", {})
         ch_num_str = str(chapter.get("chapter_num", ""))
 
-        modal_loc = self._wait_publish_settings(
-            page, editor_scope, modal_cfg, el_timeout=el_timeout, modal_timeout=modal_timeout,
+        modal_loc, modal_id = self._wait_publish_settings(
+            page, editor_scope, el_timeout=el_timeout, modal_timeout=modal_timeout,
             check_timeout=int(timeouts.get("content_check_wait", 45000)), allow_full_check=allow_full_check,
         )
 
@@ -1726,8 +1778,13 @@ class FanqieAutomator:
         if verify_text is not None:
             verify_text()
 
+        live_dialogs = self._snapshot_publish_dialogs(page, editor_scope)
+        if (not live_dialogs or len(live_dialogs) != 1 or live_dialogs[0][2] != modal_id
+                or live_dialogs[0][0] not in self._PUBLISH_SETTINGS_TITLES):
+            raise EditorNavigationError("发布设置在核对后发生变化；本章未提交。")
+
         if dry_run:
-            confirm_btn.scroll_into_view_if_needed()
+            confirm_btn.scroll_into_view_if_needed(timeout=modal_timeout)
             self.emit_log(
                 "SUCCESS",
                 f"【试跑模式】《{chapter.get('title', '')}》已核对发布设置，未点击确认发布。",
