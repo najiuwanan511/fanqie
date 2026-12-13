@@ -17,7 +17,9 @@ from .automator import automator
 
 STATIC_DIR = storage.RESOURCE_DIR / "app" / "static"
 
-app = FastAPI(title="番茄小说多书可视化自动发布工具（Windows版）", version="1.6.1")
+from .version import VERSION
+
+app = FastAPI(title="番茄小说多书可视化自动发布工具（Windows版）", version=VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 

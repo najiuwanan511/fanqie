@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build*/
+.wix/
+.wix-tools/
+dist/
+release/
+browser_profile/
+.env
+.env.*
+data/*
+!data/books.example.json
+!data/progress/
+data/progress/*
+!data/progress/.gitkeep
+config/selectors.local.json

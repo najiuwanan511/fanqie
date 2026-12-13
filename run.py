@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 
 from app.storage import APP_DIR, RESOURCE_DIR, ensure_dirs
+from app.updater import check_update, download_update
+from app.version import VERSION
 
 EDIT_MENU_LABELS = ("撤销", "重做", "剪切", "复制", "粘贴", "全选")
 PAGE_MENU_LABELS = ("复制", "重新加载界面")
@@ -46,11 +48,11 @@ def _check_firefox() -> dict:
 
 def main(report_path: Path | None = None) -> int:
     import uvicorn
-    from PySide6.QtCore import QLibraryInfo, QLocale, QTimer, QTranslator, QUrl, qVersion
+    from PySide6.QtCore import QLibraryInfo, QLocale, QObject, QTimer, QTranslator, QUrl, Signal, qVersion
     from PySide6.QtGui import QIcon
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMessageBox
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QMessageBox
 
     from app.main import app as api
 
@@ -77,7 +79,7 @@ def main(report_path: Path | None = None) -> int:
     ui.setWindowIcon(icon)
     window = QMainWindow()
     window.setWindowIcon(icon)
-    window.setWindowTitle(ui.applicationName())
+    window.setWindowTitle(f"{ui.applicationName()} {VERSION}")
     window.resize(1360, 860)
     class ChineseWebView(QWebEngineView):
         def contextMenuEvent(self, event):
@@ -109,9 +111,46 @@ def main(report_path: Path | None = None) -> int:
     view.setPage(page)
     window.setCentralWidget(view)
     window.statusBar().showMessage("正在启动本地服务…")
+    update_menu = window.menuBar().addMenu("软件更新")
+    check_action = update_menu.addAction(f"检查更新（当前 {VERSION}）")
+
+    class UpdateEvents(QObject):
+        finished = Signal(str, object, str)
+
+    update_events = UpdateEvents(window)
+
+    def update_work(phase, call):
+        check_action.setEnabled(False)
+        window.statusBar().showMessage("正在检查 GitHub 发行版本…" if phase == "check" else "正在下载安装包并核验 SHA-256…")
+
+        def task():
+            try:
+                value = call()
+            except Exception as exc:
+                update_events.finished.emit(phase, None, str(exc))
+            else:
+                update_events.finished.emit(phase, value, "")
+        threading.Thread(target=task, name="github-update", daemon=True).start()
+
+    def update_finished(phase, result, error):
+        check_action.setEnabled(True)
+        window.statusBar().clearMessage()
+        if error:
+            QMessageBox.warning(window, "软件更新", f"软件更新未完成：{error}")
+        elif phase == "download":
+            QMessageBox.information(window, "下载并校验完成", f"安装包已保存：\n{result}\n\n请停止任务并关闭本软件后，双击安装包完成升级。")
+        elif result is None:
+            QMessageBox.information(window, "软件更新", f"当前已是最新公开稳定版（{VERSION}）。")
+        elif QMessageBox.question(window, "发现新版本", f"发现 {result.version}，是否下载安装包（约 {result.size // (1024 * 1024)} MB）？") == QMessageBox.StandardButton.Yes:
+            path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 安装包 (*.msi)")
+            if path:
+                update_work("download", lambda: download_update(result, path))
+
+    update_events.finished.connect(update_finished)
+    check_action.triggered.connect(lambda: update_work("check", check_update))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     checks: dict = {"qt": qVersion(), "locale": QLocale().name(), "page_context_menu": PAGE_MENU_LABELS,
-                    "edit_context_menu": EDIT_MENU_LABELS, "ok": False}
+                    "edit_context_menu": EDIT_MENU_LABELS, "version": VERSION, "update_menu": check_action.text(), "ok": False}
     result = 0
     err: list[str] = []
 

@@ -72,6 +72,7 @@
       "[contenteditable='true'][data-placeholder*='标题']",
       "[role='textbox'][aria-label*='标题']",
       "input[aria-label*='标题']",
+      "textarea[aria-label*='标题']",
       ".chapter-title input",
       ".chapter-title textarea",
       "[class*='title-input'] input"
@@ -92,7 +93,7 @@
     ],
     "next_step_button": [
       "button:has-text('下一步')",
-      "button:has-text('发布')",
+      "button:has-text('发布设置')",
       "span:has-text('下一步')"
     ]
   },

@@ -295,6 +295,159 @@ def _first_visible(locator):
     return None
 
 
+
+_DRAFT_ROWS = "tbody tr, [role='row'], [class*='draft-item']"
+_DRAFT_TITLE = re.compile(r"^第\s*[\d零〇一二两三四五六七八九十百千万]+\s*章\s*\S")
+_DRAFT_TAB = re.compile(r"^\s*草稿箱(?:\s*[（(]\d+[）)])?\s*$")
+_DRAFT_DENY = {"发布", "已发布", "发布成功", "审核中", "待审核", "审核通过", "审核失败", "已提交", "已下架", "定时发布", "已定时", "等待发布", "待发布"}
+
+
+def _is_selected(tab):
+    return tab.evaluate(r"""el => {
+        for(let node=el, n=0; node && n<4; n++,node=node.parentElement){
+            if(['aria-selected','aria-checked','aria-current'].some(k => ['true','page'].includes(node.getAttribute(k))) ||
+                ['active','selected'].includes(node.dataset.state) ||
+                /(?:^|[\s_-])(?:active|selected|checked)(?=$|[\s_-])/i.test(String(node.className))) return true;
+            if(node.getAttribute('role')==='tablist') break;
+        }
+        return false;
+    }""")
+
+
+def _same_book_manage(page, book_id):
+    u = urlsplit(page.url)
+    return u.scheme == "https" and (u.hostname == "fanqienovel.com" or (u.hostname or "").endswith(".fanqienovel.com")) and bool(
+        book_id and re.fullmatch(rf"/main/writer/chapter-manage/{re.escape(book_id)}/?", u.path)
+    )
+
+
+def _open_verified_drafts(page, book_id, config):
+    if not _same_book_manage(page, book_id):
+        raise EditorNavigationError("草稿箱所在页与当前选中的作品不一致。")
+    tabs = page.get_by_role("tab", name=_DRAFT_TAB)
+    for selector in config.get("draft_tab_button", []):
+        tabs = tabs.or_(page.locator(selector).filter(has_text=_DRAFT_TAB))
+    tabs = tabs.or_(page.get_by_text(_DRAFT_TAB))
+    tab = _first_visible(tabs)
+    if tab is None:
+        raise EditorNavigationError("未找到草稿箱入口。")
+    tab.click(timeout=3000)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        controls = tab.evaluate(r"""el => (el.closest('[aria-controls]') || el).getAttribute('aria-controls')""")
+        if controls and re.fullmatch(r"[\w:-]+", controls):
+            panel = page.locator(f'[id="{controls}"]')
+            if panel.count() == 1 and panel.is_visible() and (_is_selected(tab) or _is_selected(panel)):
+                return panel
+        manager = _first_visible(page.get_by_role("tab", name="章节管理", exact=True).or_(
+            page.get_by_text("章节管理", exact=True)))
+        if _is_selected(tab) and not (manager is not None and _is_selected(manager)):
+            panel = _first_visible(page.locator("[role='tabpanel'], [data-view='drafts'], [data-tab='drafts']"))
+            return panel or page
+        page.wait_for_timeout(150)
+    raise EditorNavigationError("无法确认「草稿箱」已切换成功，已停止导入，未使用章节管理页的数据。")
+
+
+def _verified_draft_rows(scope, config, *, wait=True):
+    rows = scope.locator(_DRAFT_ROWS)
+    if wait:
+        try:
+            rows.first.wait_for(state="visible", timeout=3000)
+        except Exception:
+            return []
+    result = []
+    for row in rows.all():
+        if not row.is_visible():
+            continue
+        cells = [s.strip() for s in row.locator("td, [role='cell'], [role='gridcell']").all_inner_texts()]
+        if any(set(s.splitlines()) & _DRAFT_DENY for s in cells):
+            continue
+        title = next((v for v in cells if _DRAFT_TITLE.match(v)), "")
+        if not title:
+            continue
+        edit_candidates = row.get_by_role("button", name=re.compile(r"^(编辑|继续写作|编辑草稿)$")).or_(
+            row.get_by_role("link", name=re.compile(r"^(编辑|继续写作|编辑草稿)$")))
+        for selector in config.get("draft_edit_button", []):
+            edit_candidates = edit_candidates.or_(row.locator(selector))
+        edit = _first_visible(edit_candidates)
+        if edit is None or not edit.is_enabled():
+            continue
+        number = catalog.draft_title_parts(title)[0]
+        words = next((n for v in cells if (n := catalog.nonnegative_int(v)) is not None and n > 0), 0)
+        raw_id = row.get_attribute("data-draft-id") or row.get_attribute("data-item-id") or ""
+        if not re.fullmatch(r"\d{6,}", raw_id):
+            raw_id = ""
+        # No fabricated editor URL: the worker always re-opens the verified row via its real Edit control.
+        chapter, normalized = catalog.draft_title_parts(title)
+        draft_id = raw_id or f"row:{chapter}:{normalized}:{words}"
+        result.append((dict(draft_id=draft_id, chapter_num=number, title=title, word_count=words, edit_url=""), edit))
+    return result
+
+
+def _read_filtered_published_total(page):
+    total = _first_visible(page.locator(_PAGINATION_TOTAL))
+    if total is not None:
+        return catalog.published_from_text(total.inner_text(timeout=1200), selected_published=True)
+    return None
+
+
+def _count_with_status_filter(page):
+    # A total from one selected volume must never be displayed as the total for the whole book.
+    volume = _first_visible(page.get_by_text(re.compile(r"^\s*(?:第[一二两三四五六七八九十百\d]+卷\s*[:：]|全部分卷\s*$)")))
+    if volume is not None and volume.inner_text().strip() != "全部分卷":
+        try:
+            volume.click(timeout=1800)
+            option = _first_visible(page.get_by_role("option", name="全部分卷", exact=True).or_(
+                page.locator("[class*='select-option']").filter(has_text=re.compile(r"^\s*全部分卷\s*$"))))
+            if option is None:
+                return None
+            option.click(timeout=1800)
+            if not volume.is_visible() and not page.get_by_text("全部分卷", exact=True).first.is_visible():
+                return None
+        except Exception:
+            return None
+    original_total = _read_filtered_published_total(page)
+    label = _first_visible(page.get_by_text(re.compile(r"^\s*审核状态(?:\s*[:：])?(?:\s*(?:全部|已发布|待审核|审核中))?")))
+    if label is None:
+        return None
+    group = label
+    combo = None
+    for _ in range(4):
+        controls = group.locator("select, [role='combobox'], [class$='-select'], [class*='select-view']")
+        combo = _first_visible(controls)
+        if combo is not None:
+            break
+        group = group.locator("..")
+    if combo is None:
+        return None
+    try:
+        if combo.evaluate("el => el.tagName === 'SELECT'"):
+            combo.select_option(label="已发布", timeout=2200)
+            if combo.evaluate("el => el.selectedOptions[0]?.textContent.trim()") != "已发布":
+                return None
+        else:
+            combo.click(timeout=2200)
+            option = _first_visible(page.get_by_role("option", name="已发布", exact=True).or_(
+                page.locator("[class*='select-option']:not([class*='disabled'])").filter(has_text=_PUBLISHED_TAB_NAMES)))
+            if option is None:
+                return None
+            option.click(timeout=2200)
+            value = combo.evaluate("el => (el.innerText || el.querySelector('input')?.value || '').trim()")
+            if value != "已发布":
+                return None
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(160)
+            count = _read_filtered_published_total(page)
+            if count is not None and count != original_total:
+                return count
+        # An unchanged generic total may still belong to the unfiltered view.
+        return None
+    except Exception:
+        return None
+
+
+
 def _probe_book_chapters(page, book, selectors):
     """只查看管理页和分页；不打开编辑器，不创建或发布章节。"""
     page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=12000)
@@ -321,8 +474,10 @@ def _probe_book_chapters(page, book, selectors):
     published = catalog.published_from_text(page.locator("body").inner_text(timeout=4000))
     tab = _first_visible(page.get_by_role("tab", name=_PUBLISHED_TAB_NAMES).or_(
         page.locator(_TAB_LIKE).filter(has_text=_PUBLISHED_TAB_NAMES)))
-    if published is not None or tab is None:
+    if published is not None:
         return creatable, published
+    if tab is None:
+        return creatable, _count_with_status_filter(page)
     try:
         tab.click(timeout=2200)
         # 确认“已发布”标签激活后，再读取分页总数，避免拿到全量或草稿数。
@@ -338,7 +493,7 @@ def _probe_book_chapters(page, book, selectors):
                 published = catalog.published_from_text(total.inner_text(timeout=1500), selected_published=True)
     except Exception:
         pass
-    return creatable, published
+    return creatable, published if published is not None else _count_with_status_filter(page)
 
 
 @dataclass
@@ -690,12 +845,15 @@ class FanqieAutomator:
             self._browser_alive = True
             selectors = storage.get_selectors()
             draft_cfg = selectors.get("draft_box", {})
-            found_drafts: Dict[str, Dict[str, Any]] = {}
             fq_bid = (book.get("fanqie_book_id") or "").strip()
             if not fq_bid:
                 m = re.search(r"(\d{6,})", book.get("writer_url") or "")
                 if m:
                     fq_bid = m.group(1)
+
+            with self._lock:
+                self._draft_cache.pop(book_id, None)
+                self._draft_sync_version += 1
 
             self.emit_log("INFO", f"正在拉取《{book['book_name']}》的草稿箱文章列表...")
             try:
@@ -703,52 +861,13 @@ class FanqieAutomator:
                     ctx = self._launch_persistent_context(p, headless=True)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-                    def _on_response(resp: Any) -> None:
-                        try:
-                            ct = (resp.headers.get("content-type") or "").lower()
-                            if "json" not in ct:
-                                return
-                            u = resp.url.lower()
-                            if any(k in u for k in ("draft", "chapter", "article", "item")):
-                                _extract_drafts_from_json_payload(resp.json(), fq_bid, found_drafts)
-                        except Exception:
-                            pass
-
-                    page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
-                    page.wait_for_timeout(2000)
-
-                    login_keywords = selectors.get("urls", {}).get("login_check_keywords", ["login", "passport"])
-                    if any(kw in page.url.lower() for kw in login_keywords):
-                        storage.save_session_state(False, "")
-                        self.emit_log("ERROR", "登录态已失效，请先重新登录番茄作家专区。")
+                    try:
+                        page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
+                        scope = _open_verified_drafts(page, fq_bid, draft_cfg)
+                        unique = catalog.merge_drafts(row for row, _ in _verified_draft_rows(scope, draft_cfg))
+                    finally:
                         ctx.close()
-                        return
 
-                    # 只在切换到草稿箱后采集，避免混入章节管理页的已发布文章。
-                    tab_open = False
-                    page.on("response", _on_response)
-                    for sel in draft_cfg.get("draft_tab_button", []):
-                        try:
-                            tab = page.locator(sel).first
-                            if tab.count() > 0 and tab.is_visible():
-                                tab.click()
-                                page.wait_for_timeout(2500)
-                                tab_open = True
-                                break
-                        except Exception:
-                            continue
-
-                    page.remove_listener("response", _on_response)
-                    if tab_open:
-                        _extract_drafts_from_dom(page, found_drafts)
-                    ctx.close()
-
-                if not tab_open:
-                    raise RuntimeError("未找到草稿箱标签；未将章节管理页的文章作为草稿导入。")
-                unique = catalog.merge_drafts(found_drafts.values())
-                for index, draft in enumerate(unique, start=1):
-                    if draft.get("chapter_num") is None:
-                        draft["chapter_num"] = index
                 drafts = sorted(unique, key=lambda x: (int(x.get("chapter_num") or 0), x.get("title", "")))
                 with self._lock:
                     self._draft_cache[book_id] = drafts
@@ -882,17 +1001,27 @@ class FanqieAutomator:
                     page.keyboard.press("Enter")
 
     def _set_switch_state(self, switch_loc: Any, desired_on: bool) -> None:
-        is_on = switch_loc.evaluate(
-            """el => {
-                if (el.tagName && el.tagName.toLowerCase() === 'input') return !!el.checked;
-                const aria = el.getAttribute('aria-checked');
-                if (aria !== null) return aria === 'true';
-                const cls = (el.className || '').toString();
-                return cls.includes('checked') || cls.includes('active');
-            }"""
-        )
-        if bool(is_on) != bool(desired_on):
+        state_script = r"""el => {
+            if (el.tagName === 'INPUT' && el.type === 'checkbox') return !!el.checked;
+            const aria = el.getAttribute('aria-checked') ?? el.getAttribute('aria-pressed');
+            if (aria !== null) return aria === 'true';
+            return /(?:^|[\s_-])(?:checked|active)(?:$|[\s_-])/i.test(String(el.className));
+        }"""
+        if bool(switch_loc.evaluate(state_script)) != bool(desired_on):
             switch_loc.click()
+        if bool(switch_loc.evaluate(state_script)) != bool(desired_on):
+            raise EditorNavigationError("未能核对「定时发布」开关状态；本章未提交。")
+
+    @staticmethod
+    def _find_publish_dialog(page, editor_scope, modal_cfg):
+        scopes = [page] if editor_scope is None or editor_scope is page else [editor_scope, page]
+        for scope in scopes:
+            dialog = scope.locator("[role='dialog'], [aria-modal='true'], dialog, .arco-modal, .byte-modal, .ant-modal")
+            dialog = dialog.filter(has_text=re.compile(r"发布设置|定时发布"))
+            candidate = _first_visible(dialog)
+            if candidate is not None:
+                return candidate
+        return None
 
     def _complete_publish_modal(
         self,
@@ -915,18 +1044,28 @@ class FanqieAutomator:
         modal_cfg = selectors.get("publish_modal", {})
         ch_num_str = str(chapter.get("chapter_num", ""))
 
-        next_btn, _ = self._find_first_visible(
-            page, editor_cfg.get("next_step_button", []), timeout_ms=el_timeout, root=editor_scope
-        )
-        next_btn.click()
-        self.emit_log("INFO", "已点击「下一步」，等待「发布设置」弹窗...")
-
-        try:
-            modal_loc, _ = self._find_first_visible(page, modal_cfg.get("modal_container", []), timeout_ms=modal_timeout, root=editor_scope)
-        except TimeoutError:
-            if editor_scope is None or editor_scope is page:
-                raise
-            modal_loc, _ = self._find_first_visible(page, modal_cfg.get("modal_container", []), timeout_ms=modal_timeout)
+        modal_loc = self._find_publish_dialog(page, editor_scope, modal_cfg)
+        if modal_loc is None:
+            scope = editor_scope or page
+            next_step = re.compile(r"^\s*(?:下一步|发布设置|定时发布设置)\s*$")
+            entry = scope.get_by_role("button", name=next_step).or_(
+                scope.get_by_role("link", name=next_step)).or_(scope.get_by_text(next_step))
+            try:
+                entry.first.wait_for(state="visible", timeout=el_timeout)
+                btn = _first_visible(entry)
+                if btn is None:
+                    raise RuntimeError("发布设置入口不可见")
+                btn.click(timeout=el_timeout)
+            except Exception as exc:
+                raise EditorNavigationError("已进入核对过的编辑页，但没有可靠的「下一步／发布设置」入口；本章未提交。") from exc
+            self.emit_log("INFO", "已打开发布设置入口，等待「发布设置」弹窗…")
+            deadline = time.monotonic() + modal_timeout / 1000
+            while modal_loc is None and time.monotonic() < deadline:
+                self._check_control()
+                page.wait_for_timeout(150)
+                modal_loc = self._find_publish_dialog(page, editor_scope, modal_cfg)
+        if modal_loc is None:
+            raise EditorNavigationError("未识别到独立的「发布设置」弹窗；本章未提交。")
 
         use_ai = bool(book.get("use_ai", False))
         ai_sels = modal_cfg.get("ai_yes_radio" if use_ai else "ai_no_radio", [])
@@ -953,13 +1092,16 @@ class FanqieAutomator:
                 page, modal_cfg.get("schedule_date_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
             self._fill_input_clean(date_input, pub_date)
-            page.keyboard.press("Enter")
+            date_input.blur()
 
             time_input, _ = self._find_first_visible(
                 page, modal_cfg.get("schedule_time_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
             self._fill_input_clean(time_input, pub_time)
-            page.keyboard.press("Enter")
+            time_input.blur()
+            actual_date = date_input.input_value().strip().replace("/", "-")
+            if actual_date != pub_date or time_input.input_value().strip()[:5] != pub_time:
+                raise EditorNavigationError("定时日期或时间未能回读核对；本章未提交。")
             self.emit_log("INFO", f"已填入定时发布时间：{pub_date} {pub_time}")
 
             if teaser_keywords.strip():
@@ -985,13 +1127,17 @@ class FanqieAutomator:
             confirm_btn.scroll_into_view_if_needed()
             self.emit_log(
                 "SUCCESS",
-                f"【试跑模式】《{chapter.get('title', '')}》已完成定时发布设置并停在「确认发布」按钮前，请核对页面！",
+                f"【试跑模式】《{chapter.get('title', '')}》已核对发布设置，未点击确认发布。",
             )
             return "dry_run"
 
         confirm_btn.click()
         page.wait_for_timeout(after_submit_ms)
-        self.emit_log("SUCCESS", f"《{chapter.get('title', '')}》已点击「确认发布」。")
+        receipt = re.compile(r"^\s*(?:定时发布成功|发布成功|提交成功|送审成功)\s*$")
+        if not any(_first_visible(scope.get_by_text(receipt)) is not None for scope in
+                   ([page] if editor_scope is None or editor_scope is page else [page, editor_scope])):
+            raise EditorNavigationError("已点击确认，但未收到平台明确的回执；请先在官网核对，避免重复提交。")
+        self.emit_log("SUCCESS", f"《{chapter.get('title', '')}》已收到平台提交回执。")
         return "success"
 
     @staticmethod
@@ -1160,55 +1306,44 @@ class FanqieAutomator:
         selectors: Dict[str, Any],
     ) -> str:
         """打开草稿箱中已有的文章，不改正文，防发串核对后直接进入定时发布弹窗。"""
-        timeouts = selectors.get("timeouts_ms", {})
-        page_timeout = int(timeouts.get("page_load", 30000))
-        el_timeout = int(timeouts.get("element_wait", 10000))
         draft_cfg = selectors.get("draft_box", {})
         editor_cfg = selectors.get("editor", {})
-
-        edit_url = (draft.get("edit_url") or "").strip()
-        if edit_url:
-            page.goto(edit_url, wait_until="domcontentloaded", timeout=page_timeout)
-            page.wait_for_timeout(1500)
-        else:
-            page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=page_timeout)
-            page.wait_for_timeout(1500)
-            for sel in draft_cfg.get("draft_tab_button", []):
-                try:
-                    tab = page.locator(sel).first
-                    if tab.count() > 0 and tab.is_visible():
-                        tab.click()
-                        page.wait_for_timeout(2000)
-                        break
-                except Exception:
+        book_id = str(book.get("fanqie_book_id") or "")
+        page_timeout = int(selectors.get("timeouts_ms", {}).get("page_load", 30000))
+        expected = catalog.draft_title_parts(draft["title"])
+        page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=page_timeout)
+        scope = _open_verified_drafts(page, book_id, draft_cfg)
+        self._verify_anti_mixup(page, book, selectors, stage_label="打开草稿前")
+        matches = [(row, edit) for row, edit in _verified_draft_rows(scope, draft_cfg)
+                   if row["draft_id"] == draft["draft_id"] and catalog.draft_title_parts(row["title"]) == expected]
+        if len(matches) != 1:
+            raise EditorNavigationError("当前草稿箱中未能唯一核对该草稿；请重新拉取草稿。本章未提交。")
+        existing_pages = set(page.context.pages)
+        matches[0][1].click(timeout=4000)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            self._check_control()
+            for candidate in [p for p in page.context.pages if p not in existing_pages] + [page]:
+                if candidate.is_closed():
                     continue
-            # 按草稿标题定位所在行并点击「编辑」
-            title_text = draft.get("title", "")
-            row = page.locator(f"tr:has-text('{title_text}')").first
-            edit_btn, _ = self._find_first_visible(
-                page, draft_cfg.get("draft_edit_button", []), timeout_ms=el_timeout, root=row
-            )
-            edit_btn.click()
-            page.wait_for_timeout(1800)
-
-        login_keywords = selectors.get("urls", {}).get("login_check_keywords", ["login", "passport"])
-        if any(kw in page.url.lower() for kw in login_keywords):
-            storage.save_session_state(False, "")
-            raise RuntimeError("检测到登录态已失效，请先重新登录番茄作家专区。")
-
-        # 确认编辑器已加载完成
-        self._find_first_visible(page, editor_cfg.get("next_step_button", []), timeout_ms=el_timeout)
-        self._verify_anti_mixup(page, book, selectors, stage_label="草稿定时发布前")
-
-        return self._complete_publish_modal(
-            page=page,
-            book=book,
-            chapter=draft,
-            mode="scheduled",
-            dry_run=dry_run,
-            teaser_keywords=teaser_keywords,
-            selectors=selectors,
-        )
+                editor = self._editor_form_scope(candidate, editor_cfg)
+                if editor is None:
+                    continue
+                for selector in editor_cfg.get("chapter_title_input", []):
+                    field = _first_visible(editor.locator(selector))
+                    if field is None:
+                        continue
+                    actual = field.evaluate("el => (el.value ?? el.innerText ?? '').trim()")
+                    actual_parts = catalog.draft_title_parts(actual)
+                    if actual_parts != expected and not (actual_parts[0] is None and actual_parts[1] == expected[1]):
+                        continue
+                    self._verify_anti_mixup(candidate, book, selectors, stage_label="草稿定时发布前", editor_scope=editor)
+                    return self._complete_publish_modal(
+                        page=candidate, book=book, chapter=draft, mode="scheduled",
+                        dry_run=dry_run, teaser_keywords=teaser_keywords, selectors=selectors, editor_scope=editor,
+                    )
+            page.wait_for_timeout(180)
+        raise EditorNavigationError("点击「编辑」后未在同页、新标签或嵌入页核对到草稿标题及正文编辑器；本章未提交。")
 
     # -------------------- 启动草稿箱批量定时发布 --------------------
 
@@ -1225,8 +1360,12 @@ class FanqieAutomator:
         if not book:
             raise ValueError("未找到指定书籍配置")
         drafts = catalog.merge_drafts(drafts)
-        if not drafts:
-            raise ValueError("请至少勾选一篇草稿箱文章")
+        verified = {row["draft_id"]: row for row in self.get_cached_drafts(book_id)}
+        if not drafts or any(d["draft_id"] not in verified or
+                catalog.draft_title_parts(d["title"]) != catalog.draft_title_parts(verified[d["draft_id"]]["title"]) for d in drafts):
+            raise ValueError("请先重新拉取并勾选本次核对过的草稿；旧列表不能用于排期。")
+        drafts = [{**verified[d["draft_id"]], **{key: d.get(key, "") for key in
+                   ("publish_date", "publish_time", "scheduled_at")}} for d in drafts]
         if min_delay < 0 or max_delay < min_delay:
             raise ValueError("随机间隔范围无效")
 
@@ -1315,6 +1454,15 @@ class FanqieAutomator:
                                 self._status.alarm_message = str(alarm_exc)
                                 self._status.failed += 1
                             return
+                        except EditorNavigationError as exc:
+                            self.emit_log("ERROR", f"草稿《{title}》：{exc} 已停止批次。")
+                            with self._lock:
+                                self._status.state = "error"
+                                self._status.alarm_message = str(exc)
+                                self._status.completed += 1
+                                self._status.failed += 1
+                            ctx.close()
+                            return
                         except TaskStoppedError:
                             raise
                         except Exception as ch_exc:
@@ -1334,7 +1482,7 @@ class FanqieAutomator:
                     if self._status.state not in ("stopped", "alarm", "error"):
                         self._status.state = "completed"
                 self.emit_log(
-                    "SUCCESS",
+                    "WARN" if self._status.failed else "SUCCESS",
                     f"草稿箱定时发布结束：成功 {self._status.succeeded} 篇，失败 {self._status.failed} 篇。",
                 )
             except TaskStoppedError:
