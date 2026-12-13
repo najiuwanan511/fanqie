@@ -8,12 +8,13 @@ import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import parser, scheduler, storage
 from .automator import automator
+from .maintenance import MaintenanceGate
 
 STATIC_DIR = storage.RESOURCE_DIR / "app" / "static"
 
@@ -21,6 +22,17 @@ from .version import VERSION
 
 app = FastAPI(title="番茄小说多书可视化自动发布工具（Windows版）", version=VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+update_gate = MaintenanceGate()
+
+
+@app.middleware("http")
+async def protect_update_shutdown(request, call_next):
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return await call_next(request)
+    with update_gate.mutation() as allowed:
+        if not allowed:
+            return JSONResponse({"detail": "正在准备安装更新，未开始该操作。"}, status_code=503)
+        return await call_next(request)
 
 
 class BookPayload(BaseModel):

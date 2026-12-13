@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="番茄小说自动发布工具" Manufacturer="Fanqie Publisher" Version="1.6.3"
+  <Package Name="番茄小说自动发布工具" Manufacturer="Fanqie Publisher" Version="1.6.4"
            UpgradeCode="B63F330C-E55C-46AF-AD58-925969E063A3" Scope="perUser"
            Language="2052" Codepage="936" InstallerVersion="500" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="已安装更新的版本。" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装更新的版本。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
     <Icon Id="AppIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
@@ -36,6 +36,10 @@
           <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\FanqiePublisher\Installer" Name="Installed"
                          Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKCU" Key="Software\FanqiePublisher\Installer" Name="InstallDir"
+                         Type="string" Value="[INSTALLFOLDER]" />
+          <RegistryValue Root="HKCU" Key="Software\FanqiePublisher\Installer" Name="Version"
+                         Type="string" Value="[ProductVersion]" />
         </Component>
       </Directory>
     </StandardDirectory>

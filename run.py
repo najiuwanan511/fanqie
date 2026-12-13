@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from app.storage import APP_DIR, RESOURCE_DIR, ensure_dirs
+from app import update_install
 from app.updater import check_update, download_update
 from app.version import VERSION
 
@@ -46,7 +47,7 @@ def _check_firefox() -> dict:
                 context.close()
 
 
-def main(report_path: Path | None = None) -> int:
+def main(report_path: Path | None = None, update_result: Path | None = None) -> int:
     import uvicorn
     from PySide6.QtCore import QLibraryInfo, QLocale, QObject, QTimer, QTranslator, QUrl, Signal, qVersion
     from PySide6.QtGui import QIcon
@@ -54,9 +55,22 @@ def main(report_path: Path | None = None) -> int:
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QMessageBox
 
-    from app.main import app as api
+    from app.automator import automator
+    from app.main import app as api, update_gate
 
     ensure_dirs()
+    updates = APP_DIR / "updates"
+    executable = Path(sys.executable).resolve()
+    helper = update_install.helper_path(executable, RESOURCE_DIR)
+
+    def installed_updater_available():
+        if sys.platform != "win32" or not getattr(sys, "frozen", False) or not helper.is_file():
+            return False
+        try:
+            return update_install.registered_install() == (executable, VERSION)
+        except (OSError, ValueError):
+            return False
+
     address = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     address.bind(("127.0.0.1", 0))
     address.listen()
@@ -113,6 +127,14 @@ def main(report_path: Path | None = None) -> int:
     window.statusBar().showMessage("正在启动本地服务…")
     update_menu = window.menuBar().addMenu("软件更新")
     check_action = update_menu.addAction(f"检查更新（当前 {VERSION}）")
+    cancel_update = update_menu.addAction("取消等待安装")
+    cancel_update.setEnabled(False)
+    pending = None
+    updater_process = None
+    updater_deadline = 0.0
+    handoff = None
+    update_timer = QTimer(window)
+    update_timer.setInterval(350)
 
     class UpdateEvents(QObject):
         finished = Signal(str, object, str)
@@ -133,6 +155,13 @@ def main(report_path: Path | None = None) -> int:
         threading.Thread(target=task, name="github-update", daemon=True).start()
 
     def update_finished(phase, result, error):
+        nonlocal pending
+        if not error and phase == "auto":
+            pending = result
+            cancel_update.setEnabled(True)
+            update_timer.start()
+            try_handoff()
+            return
         check_action.setEnabled(True)
         window.statusBar().clearMessage()
         if error:
@@ -141,16 +170,74 @@ def main(report_path: Path | None = None) -> int:
             QMessageBox.information(window, "下载并校验完成", f"安装包已保存：\n{result}\n\n请停止任务并关闭本软件后，双击安装包完成升级。")
         elif result is None:
             QMessageBox.information(window, "软件更新", f"当前已是最新公开稳定版（{VERSION}）。")
-        elif QMessageBox.question(window, "发现新版本", f"发现 {result.version}，是否下载安装包（约 {result.size // (1024 * 1024)} MB）？") == QMessageBox.StandardButton.Yes:
-            path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 安装包 (*.msi)")
-            if path:
-                update_work("download", lambda: download_update(result, path))
+        else:
+            prompt = QMessageBox(window)
+            prompt.setWindowTitle("发现新版本")
+            prompt.setText(f"发现 {result.version}（约 {result.size // (1024 * 1024)} MB）。")
+            if installed_updater_available():
+                prompt.setInformativeText("立即更新会后台下载并校验，等当前任务结束后在原位置安装并重开。")
+                install = prompt.addButton("立即更新", QMessageBox.ButtonRole.AcceptRole)
+            else:
+                prompt.setInformativeText("当前运行的是未登记的副本，可下载安装包。")
+                install = None
+            save = prompt.addButton("仅下载安装包", QMessageBox.ButtonRole.ActionRole)
+            prompt.addButton(QMessageBox.StandardButton.Cancel)
+            prompt.exec()
+            selected = prompt.clickedButton()
+            if install is not None and selected is install:
+                update_work("auto", lambda: (result, update_install.prepare_update(result, updates)))
+            elif selected is save:
+                path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 安装包 (*.msi)")
+                if path:
+                    update_work("download", lambda: download_update(result, path))
+
+    def clear_pending(message=""):
+        nonlocal pending, updater_process
+        pending = updater_process = None
+        update_timer.stop()
+        update_gate.release()
+        cancel_update.setEnabled(False)
+        check_action.setEnabled(True)
+        window.statusBar().showMessage(message, 7000)
+
+    def try_handoff():
+        nonlocal updater_process, updater_deadline, handoff
+        if pending is None:
+            return
+        release, job = pending
+        if updater_process is None:
+            if not update_gate.reserve(automator.update_busy):
+                window.statusBar().showMessage("更新已下载并校验，等待发布、同步或登录任务结束…")
+                return
+            cancel_update.setEnabled(False)
+            window.statusBar().showMessage("正在准备退出并安装更新…")
+            try:
+                updater_process = update_install.begin_handoff(job, release, executable, helper)
+                updater_deadline = time.monotonic() + 45
+            except Exception as exc:
+                clear_pending()
+                QMessageBox.warning(window, "软件更新", f"未开始安装：{exc}")
+        else:
+            rc = updater_process.poll()
+            if rc is None and (job / "ack").is_file():
+                update_timer.stop()
+                handoff = job
+                window.close()
+            elif rc is not None or time.monotonic() > updater_deadline:
+                failure = job / "handoff-error.txt"
+                message = failure.read_text(encoding="utf-8") if failure.is_file() else "更新程序未完成交接，原程序仍在运行。"
+                clear_pending()
+                QMessageBox.warning(window, "软件更新", message)
 
     update_events.finished.connect(update_finished)
+    update_timer.timeout.connect(try_handoff)
+    cancel_update.triggered.connect(lambda: clear_pending("已取消等待安装。"))
     check_action.triggered.connect(lambda: update_work("check", check_update))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     checks: dict = {"qt": qVersion(), "locale": QLocale().name(), "page_context_menu": PAGE_MENU_LABELS,
                     "edit_context_menu": EDIT_MENU_LABELS, "version": VERSION, "update_menu": check_action.text(), "ok": False}
+    if report_path is not None:
+        checks["update_worker_bundled"] = helper.is_file()
     result = 0
     err: list[str] = []
 
@@ -185,12 +272,26 @@ def main(report_path: Path | None = None) -> int:
             view.setUrl(start_url)
 
     def loaded(ok: bool) -> None:
+        nonlocal update_result
         if not ok:
             fail("桌面界面未能加载本地服务。")
             return
         window.statusBar().clearMessage()
         if report_path is not None:
             page.runJavaScript("document.title", finish_check)
+        elif update_result is not None:
+            report_file, update_result = update_result, None
+            try:
+                result_path = report_file.resolve(strict=True)
+                if not result_path.is_relative_to(updates.resolve()) or result_path.name != "result.json":
+                    return
+                outcome = json.loads(result_path.read_text(encoding="utf-8"))
+                if outcome["state"] == "ok":
+                    window.statusBar().showMessage(outcome["message"], 15000)
+                else:
+                    QMessageBox.warning(window, "软件更新未完成", f"{outcome['message']}\n更新记录：{result_path.parent}")
+            except (OSError, ValueError, KeyError):
+                pass
 
     def finish_check(title: str) -> None:
         nonlocal result
@@ -218,9 +319,13 @@ def main(report_path: Path | None = None) -> int:
     ui.exec()
     startup_timer.stop()
     quit_timer.stop()
+    update_timer.stop()
     server.should_exit = True
     worker.join(timeout=5)
     address.close()
+    if handoff is not None and not worker.is_alive():
+        # The separate updater still waits for this actual process to exit.
+        (handoff / "released").touch()
     if report_path is not None:
         report_path.write_text(json.dumps(checks, ensure_ascii=False), encoding="utf-8")
         if not checks["ok"]:
@@ -231,8 +336,23 @@ def main(report_path: Path | None = None) -> int:
 if __name__ == "__main__":
     _configure_runtime()
     report = Path(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == "--self-test" else None
+    update_result = Path(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == "--update-result" else None
+    desktop_lock = None
     try:
-        exit_code = main(report)
+        if sys.platform == "win32":
+            desktop_lock = update_install.acquire_lock(APP_DIR / "desktop.lock")
+            installation_lock = update_install.acquire_lock(APP_DIR / "installing.lock")
+            if installation_lock is not None:
+                installation_lock.close()
+            if desktop_lock is None or installation_lock is None:
+                if report is not None:
+                    report.write_text(json.dumps({"ok": False, "error": "desktop in use"}), encoding="utf-8")
+                else:
+                    ctypes_message = "软件已打开或正在安装更新，请稍后再打开。"
+                    import ctypes
+                    ctypes.windll.user32.MessageBoxW(None, ctypes_message, "番茄小说自动发布工具", 0x40)
+                raise SystemExit(2)
+        exit_code = main(report, update_result)
     except Exception:
         APP_DIR.mkdir(parents=True, exist_ok=True)
         (APP_DIR / "startup_error.log").write_text(traceback.format_exc(), encoding="utf-8")
@@ -242,4 +362,7 @@ if __name__ == "__main__":
             import ctypes
             ctypes.windll.user32.MessageBoxW(None, f"启动失败。日志：{APP_DIR / 'startup_error.log'}", "番茄小说自动发布工具", 0x10)
         exit_code = 1
+    finally:
+        if desktop_lock is not None:
+            desktop_lock.close()
     raise SystemExit(exit_code)

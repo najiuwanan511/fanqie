@@ -81,4 +81,19 @@ exe = EXE(
     runtime_tmpdir=None,
     console=False,  # 无黑框独立桌面窗口模式
 )
-bundle = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='FanqiePublisher')
+worker_analysis = Analysis(
+    [str(root / 'update_worker.py')],
+    pathex=[str(root)],
+    excludes=['PySide6', 'playwright', 'fastapi', 'uvicorn'],
+    noarchive=False,
+)
+worker = EXE(
+    PYZ(worker_analysis.pure),
+    worker_analysis.scripts,
+    worker_analysis.binaries,
+    worker_analysis.datas,
+    name="FanqieUpdateWorker",
+    console=False,
+    upx=False,
+)
+bundle = COLLECT(exe, worker, a.binaries, a.datas, strip=False, upx=False, name='FanqiePublisher')

@@ -800,6 +800,13 @@ class FanqieAutomator:
         self._draft_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._draft_fetch: Dict[str, Dict[str, Any]] = {}
 
+    def update_busy(self) -> bool:
+        with self._lock:
+            return self._status.state in ("running", "paused") or any(
+                thread is not None and thread.is_alive()
+                for thread in (self._worker_thread, self._login_thread, self._sync_thread, self._draft_thread)
+            )
+
     def emit_log(self, level: str, message: str) -> None:
         with self._lock:
             self._log_seq += 1
