@@ -74,6 +74,7 @@ class RunBatchRequest(BaseModel):
     min_delay: int = Field(default=5, ge=0, le=300)
     max_delay: int = Field(default=15, ge=0, le=600)
     teaser_keywords: str = ""
+    allow_full_check: bool = Field(default=False, strict=True)
 
 
 class RunDraftScheduleRequest(BaseModel):
@@ -83,6 +84,7 @@ class RunDraftScheduleRequest(BaseModel):
     min_delay: int = Field(default=5, ge=0, le=300)
     max_delay: int = Field(default=15, ge=0, le=600)
     teaser_keywords: str = ""
+    allow_full_check: bool = Field(default=False, strict=True)
 
 
 class OpenLoginRequest(BaseModel):
@@ -304,6 +306,7 @@ def api_start_task(req: RunBatchRequest) -> Dict[str, Any]:
             min_delay=req.min_delay,
             max_delay=req.max_delay,
             teaser_keywords=req.teaser_keywords,
+            allow_full_check=req.allow_full_check,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -319,6 +322,7 @@ def api_start_draft_schedule(req: RunDraftScheduleRequest) -> Dict[str, Any]:
             min_delay=req.min_delay,
             max_delay=req.max_delay,
             teaser_keywords=req.teaser_keywords,
+            allow_full_check=req.allow_full_check,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

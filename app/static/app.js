@@ -553,7 +553,10 @@ $("#btn-start-draft-schedule").addEventListener("click", async () => {
   }
 
   const dryRun = $("#draft-dry-run-toggle").checked;
-  if (!dryRun && !confirm(`确认正式将这 ${selected.length} 篇草稿设置为定时发布？`)) {
+  const allowFullCheck = $("#draft-allow-full-check").checked;
+  const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
+  const draftPrompt = dryRun ? "确认试跑首篇草稿？不会点击确认发布。" : `确认正式将这 ${selected.length} 篇草稿设置为定时发布？`;
+  if ((!dryRun || allowFullCheck) && !confirm(draftPrompt + checkNote)) {
     return;
   }
 
@@ -568,6 +571,7 @@ $("#btn-start-draft-schedule").addEventListener("click", async () => {
         min_delay: Number($("#delay-min").value || 5),
         max_delay: Number($("#delay-max").value || 15),
         teaser_keywords: $("#draft-teaser").value || "",
+        allow_full_check: allowFullCheck,
       }),
     });
     $("#alarm-banner").classList.add("hidden");
@@ -892,7 +896,10 @@ $("#btn-start-task").addEventListener("click", async () => {
   }
 
   const dryRun = $("#dry-run-toggle").checked;
-  if (!dryRun && !confirm(`确认正式执行？\n模式：${mode}\n章节数：${selected.length} 章`)) {
+  const allowFullCheck = mode !== "draft" && $("#allow-full-check").checked;
+  const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
+  const runPrompt = dryRun ? "确认试跑首章？不会点击确认发布。" : `确认正式执行？\n模式：${mode}\n章节数：${selected.length} 章`;
+  if ((!dryRun || allowFullCheck) && !confirm(runPrompt + checkNote)) {
     return;
   }
 
@@ -908,6 +915,7 @@ $("#btn-start-task").addEventListener("click", async () => {
         min_delay: Number($("#delay-min").value || 5),
         max_delay: Number($("#delay-max").value || 15),
         teaser_keywords: $("#sched-teaser").value || "",
+        allow_full_check: allowFullCheck,
       }),
     });
     $("#alarm-banner").classList.add("hidden");
