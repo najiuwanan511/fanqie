@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>番茄小说多书可视化自动发布工具</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+          <path d="M9 7h6"></path>
+          <path d="M9 11h6"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>番茄小说多书自动发布工具</h1>
+        <p class="subtitle">Windows 桌面工作台 · 防发串双校验 · 草稿箱批量定时发布</p>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="workspace">发布工作台</button>
+      <button class="tab-btn" data-tab="drafts">草稿箱定时发布</button>
+      <button class="tab-btn" data-tab="books">多书管理</button>
+      <button class="tab-btn" data-tab="selectors">选择器配置</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <span id="login-status-badge" class="login-badge login-off">● 未登录</span>
+      <button id="btn-sync-books-top" class="btn btn-light btn-sm">一键获取书籍</button>
+      <button id="btn-open-login" class="btn btn-outline btn-sm">打开浏览器登录</button>
+      <button id="btn-exit-app" class="btn btn-light btn-sm" title="安全退出软件与后台服务">退出</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 首次使用 3 步引导条（已有书籍后自动隐藏） -->
+    <div id="onboarding-bar" class="onboarding-bar">
+      <div class="onboarding-steps">
+        <span class="step-chip"><span class="step-num">1</span>点击右上角「打开浏览器登录」</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip"><span class="step-num">2</span>登录成功后自动关闭窗口并获取你的书籍</span>
+        <span class="step-arrow">→</span>
+        <span class="step-chip"><span class="step-num">3</span>导入本地 .txt 或切换到「草稿箱定时发布」</span>
+      </div>
+      <button id="btn-hide-onboarding" class="btn btn-light btn-sm">隐藏提示</button>
+    </div>
+
+    <!-- 防发串警报条 -->
+    <div id="alarm-banner" class="alarm-banner hidden">
+      <div class="alarm-content">
+        <strong>防发串警报：</strong>
+        <span id="alarm-text"></span>
+      </div>
+      <button id="btn-close-alarm" class="btn btn-sm btn-light">我知道了</button>
+    </div>
+
+    <!-- 顶部 KPI 概览条 -->
+    <div class="kpi-strip">
+      <div class="kpi-card">
+        <span class="kpi-label">当前连载书籍</span>
+        <span id="kpi-book-name" class="kpi-value">未选择书籍</span>
+        <span id="kpi-book-sub" class="kpi-sub">点击「一键获取书籍」自动同步</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">本地稿件待发</span>
+        <span id="kpi-local-count" class="kpi-value">0 / 0 章</span>
+        <span class="kpi-sub">已勾选 / 已解析章节数</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">草稿箱待排期</span>
+        <span id="kpi-draft-count" class="kpi-value">0 篇</span>
+        <span class="kpi-sub">切至「草稿箱定时发布」拉取</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">当前执行状态</span>
+        <span id="kpi-task-state" class="kpi-value">空闲</span>
+        <span id="kpi-task-sub" class="kpi-sub">试跑模式默认开启以保护账号</span>
+      </div>
+    </div>
+
+    <!-- ==================== Tab 1: 发布工作台（本地稿件） ==================== -->
+    <section id="tab-workspace" class="tab-panel active">
+      <div class="workspace-grid">
+        <aside class="sidebar">
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">1</span>当前书籍</h2>
+              <div style="display:flex; gap:10px; align-items:center;">
+                <button id="btn-sync-books-side" class="link-btn">获取书籍</button>
+                <button id="btn-goto-books" class="link-btn">管理书籍</button>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="active-book-select">切换连载小说</label>
+              <select id="active-book-select"></select>
+            </div>
+            <div id="active-book-meta" class="book-meta empty-hint">
+              请先登录并点击「一键获取书籍」，或在「多书管理」中手动添加
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">2</span>发布模式</h2>
+            </div>
+            <div class="mode-list">
+              <label class="mode-option">
+                <input type="radio" name="publish-mode" value="draft" checked />
+                <div>
+                  <strong>模式一：仅存草稿 <em class="mode-tag">跳过弹窗</em></strong>
+                  <span>填完章号、标题、正文后直接点「存草稿」</span>
+                </div>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="publish-mode" value="publish_now" />
+                <div>
+                  <strong>模式二：立即发布 <em class="mode-tag">立刻上线</em></strong>
+                  <span>点「下一步」→ 选 AI → 关定时发布 → 确认发布</span>
+                </div>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="publish-mode" value="scheduled" />
+                <div>
+                  <strong>模式三：定时发布 <em class="mode-tag">按表排期</em></strong>
+                  <span>生成排期预览表后自动开启定时发布并填入时间</span>
+                </div>
+              </label>
+            </div>
+
+            <div id="schedule-config" class="schedule-config hidden">
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="sched-start-date">起始日期</label>
+                  <input type="date" id="sched-start-date" />
+                </div>
+                <div class="form-group">
+                  <label for="sched-per-day">每日发布章数</label>
+                  <input type="number" id="sched-per-day" min="1" max="50" value="2" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="sched-time-slots">固定发布时间点（逗号分隔，24小时制）</label>
+                <input type="text" id="sched-time-slots" value="00:01, 12:00" placeholder="例如 00:01, 12:00" />
+              </div>
+              <div class="form-group">
+                <label for="sched-teaser">预告关键词（可选，默认留空）</label>
+                <input type="text" id="sched-teaser" placeholder="留空则跳过填写" />
+              </div>
+              <button id="btn-generate-schedule" class="btn btn-secondary full-width">
+                生成排期预览表
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">3</span>安全与执行</h2>
+            </div>
+            <label class="switch-row">
+              <div>
+                <strong>后台试跑</strong>
+                <span class="hint-text">验证首章，不保存或发布；结果显示在运行日志</span>
+              </div>
+              <span class="toggle-switch">
+                <input type="checkbox" id="dry-run-toggle" checked />
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+
+            <div class="form-row" style="margin-top: 12px;">
+              <div class="form-group">
+                <label for="delay-min">随机间隔最小(秒)</label>
+                <input type="number" id="delay-min" min="0" max="300" value="5" />
+              </div>
+              <div class="form-group">
+                <label for="delay-max">随机间隔最大(秒)</label>
+                <input type="number" id="delay-max" min="0" max="600" value="15" />
+              </div>
+            </div>
+
+            <div class="action-buttons">
+              <button id="btn-start-task" class="btn btn-primary full-width">开始批量执行</button>
+              <div class="btn-row">
+                <button id="btn-pause-task" class="btn btn-outline" disabled>暂停</button>
+                <button id="btn-resume-task" class="btn btn-outline" disabled>继续</button>
+                <button id="btn-stop-task" class="btn btn-danger" disabled>停止</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <div class="main-area">
+          <div class="card">
+            <div class="card-header">
+              <h2>稿件导入与章节选择</h2>
+              <span id="chapter-summary" class="badge">共 0 章 · 已选 0 章</span>
+            </div>
+
+            <div class="import-bar">
+              <input
+                type="text"
+                id="manuscript-path-input"
+                placeholder="例如 D:\novels\我的小说.txt 或 D:\novels\按章目录"
+              />
+              <button id="btn-pick-file" class="btn btn-outline">选文件</button>
+              <button id="btn-pick-folder" class="btn btn-outline">选文件夹</button>
+              <button id="btn-parse-path" class="btn btn-primary">解析路径</button>
+              <label class="btn btn-light file-upload-btn" title="也可直接上传 .txt 文件">
+                上传 .txt
+                <input type="file" id="manuscript-file-input" accept=".txt" multiple hidden />
+              </label>
+            </div>
+
+            <div class="filter-bar">
+              <div class="range-group">
+                <input
+                  type="text"
+                  id="chapter-range-input"
+                  placeholder="快速区间筛选，如 1-10、11-78 或 1-5,8,12-20"
+                />
+                <button id="btn-apply-range" class="btn btn-secondary btn-sm">按区间勾选</button>
+              </div>
+              <div class="quick-select-btns">
+                <button id="btn-select-all" class="btn btn-light btn-sm">全选</button>
+                <button id="btn-select-none" class="btn btn-light btn-sm">取消全选</button>
+                <button id="btn-select-unpublished" class="btn btn-light btn-sm">仅选未发布</button>
+                <button id="btn-select-failed" class="btn btn-light btn-sm">仅选失败章(续传)</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="chapter-table">
+                <thead>
+                  <tr>
+                    <th style="width: 42px;"><input type="checkbox" id="chk-master" /></th>
+                    <th style="width: 82px;">章号</th>
+                    <th>章节标题</th>
+                    <th style="width: 88px;">字数</th>
+                    <th style="width: 112px;">发布状态</th>
+                    <th style="width: 150px;">排期时间</th>
+                    <th style="width: 72px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="chapter-tbody">
+                  <tr>
+                    <td colspan="7" class="empty-cell">点击上方「选文件」或「选文件夹」导入本地 .txt 稿件，系统将自动切分章号与标题</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="schedule-preview-card" class="card hidden">
+            <div class="card-header">
+              <h2>定时发布排期预览表</h2>
+              <span id="schedule-preview-count" class="badge badge-info">0 章</span>
+            </div>
+            <div class="table-wrap small-table">
+              <table class="chapter-table">
+                <thead>
+                  <tr>
+                    <th style="width: 82px;">章号</th>
+                    <th>章节标题</th>
+                    <th style="width: 120px;">发布日期</th>
+                    <th style="width: 100px;">发布时间</th>
+                  </tr>
+                </thead>
+                <tbody id="schedule-preview-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== Tab 2: 草稿箱定时发布 ==================== -->
+    <section id="tab-drafts" class="tab-panel">
+      <div class="workspace-grid">
+        <aside class="sidebar">
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">1</span>选择书籍与拉取草稿</h2>
+            </div>
+            <div class="form-group">
+              <label for="draft-book-select">目标连载小说</label>
+              <select id="draft-book-select"></select>
+            </div>
+            <button id="btn-fetch-drafts" class="btn btn-primary full-width">
+              一键拉取该书草稿箱文章
+            </button>
+            <p class="hint-text" style="margin-top: 8px;">
+              直接读取番茄作家后台草稿箱中已保存的文章，不改动正文，按下方排期批量设置定时发布。
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">2</span>草稿箱排期设置</h2>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="draft-start-date">起始发布日期</label>
+                <input type="date" id="draft-start-date" />
+              </div>
+              <div class="form-group">
+                <label for="draft-per-day">每天/每次发布几章</label>
+                <input type="number" id="draft-per-day" min="1" max="50" value="2" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="draft-time-slots">固定发布时间点（逗号分隔，24小时制）</label>
+              <input type="text" id="draft-time-slots" value="00:01, 12:00" placeholder="例如 00:01, 12:00" />
+            </div>
+            <div class="form-group">
+              <label for="draft-batch-limit">本次最多发布几章（0 = 全部已选草稿）</label>
+              <input type="number" id="draft-batch-limit" min="0" max="500" value="0" />
+            </div>
+            <div class="form-group">
+              <label for="draft-teaser">预告关键词（可选，默认留空）</label>
+              <input type="text" id="draft-teaser" placeholder="留空则跳过填写" />
+            </div>
+            <button id="btn-draft-preview-schedule" class="btn btn-secondary full-width">
+              生成草稿箱排期预览
+            </button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2><span class="section-num">3</span>执行草稿定时发布</h2>
+            </div>
+            <label class="switch-row">
+              <div>
+                <strong>后台试跑</strong>
+                <span class="hint-text">仅验证首篇草稿的定时设置，不点击确认发布</span>
+              </div>
+              <span class="toggle-switch">
+                <input type="checkbox" id="draft-dry-run-toggle" checked />
+                <span class="toggle-slider"></span>
+              </span>
+            </label>
+
+            <div class="action-buttons">
+              <button id="btn-start-draft-schedule" class="btn btn-primary full-width">
+                开始草稿箱定时发布
+              </button>
+              <div class="btn-row">
+                <button id="btn-draft-pause" class="btn btn-outline">暂停</button>
+                <button id="btn-draft-resume" class="btn btn-outline">继续</button>
+                <button id="btn-draft-stop" class="btn btn-danger">停止</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <div class="main-area">
+          <div class="card">
+            <div class="card-header">
+              <h2>草稿箱文章列表与排期预览</h2>
+              <span id="draft-summary" class="badge">共 0 篇草稿 · 已选 0 篇</span>
+            </div>
+
+            <div class="filter-bar">
+              <div class="quick-select-btns">
+                <button id="btn-draft-select-all" class="btn btn-light btn-sm">全选草稿</button>
+                <button id="btn-draft-select-none" class="btn btn-light btn-sm">取消全选</button>
+                <button id="btn-draft-select-first-n" class="btn btn-light btn-sm">快速勾选前 N 章（按每日章数）</button>
+              </div>
+            </div>
+
+            <div class="table-wrap" style="max-height: 460px;">
+              <table class="chapter-table">
+                <thead>
+                  <tr>
+                    <th style="width: 42px;"><input type="checkbox" id="chk-draft-master" /></th>
+                    <th style="width: 82px;">章号</th>
+                    <th>草稿标题</th>
+                    <th style="width: 88px;">字数</th>
+                    <th style="width: 125px;">计划发布日期</th>
+                    <th style="width: 96px;">计划时间</th>
+                  </tr>
+                </thead>
+                <tbody id="draft-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== Tab 3: 多书管理 ==================== -->
+    <section id="tab-books" class="tab-panel">
+      <div class="books-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2 id="book-form-title">添加新书籍</h2>
+            <button id="btn-reset-book-form" class="btn btn-light btn-sm">重置表单</button>
+          </div>
+          <form id="book-form">
+            <input type="hidden" id="book-id" />
+            <div class="form-group">
+              <label for="book-name">书名（必填，用于防发串核对）</label>
+              <input type="text" id="book-name" required placeholder="请与番茄作家后台左上角书名保持一致" />
+            </div>
+            <div class="form-group">
+              <label for="book-url">番茄作家后台该书章节管理 / 新建章节链接（必填）</label>
+              <input type="url" id="book-url" required placeholder="https://fanqienovel.com/main/writer/..." />
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="book-volume">默认分卷（可选）</label>
+                <input type="text" id="book-volume" placeholder="如：第一卷" />
+              </div>
+              <div class="form-group">
+                <label for="book-use-ai">默认是否使用 AI</label>
+                <select id="book-use-ai">
+                  <option value="false">否（未使用 AI）</option>
+                  <option value="true">是（使用 AI）</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="book-path">默认本地稿件路径（单个 .txt 或文件夹）</label>
+              <div style="display: flex; gap: 6px;">
+                <input type="text" id="book-path" placeholder="例如 D:\novels\book1 或 D:\novels\book1.txt" />
+                <button type="button" id="btn-book-pick-file" class="btn btn-outline btn-sm">选文件</button>
+                <button type="button" id="btn-book-pick-folder" class="btn btn-outline btn-sm">选目录</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="book-last-ch">预期「上次提交」章号（可选）</label>
+                <input type="text" id="book-last-ch" placeholder="留空则自动读取本地进度" />
+              </div>
+              <div class="form-group checkbox-inline">
+                <label>
+                  <input type="checkbox" id="book-strict-last" />
+                  启用「上次提交」章号严格校验
+                </label>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary full-width">保存书籍配置</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>已配置书籍列表</h2>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <button id="btn-sync-books-tab" class="btn btn-primary btn-sm">一键获取番茄书籍</button>
+              <span id="books-count-badge" class="badge">0 本</span>
+            </div>
+          </div>
+          <div id="books-list" class="books-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== Tab 4: 选择器配置 ==================== -->
+    <section id="tab-selectors" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>番茄作家后台控件选择器配置（config/selectors.json）</h2>
+          <div class="btn-row">
+            <button id="btn-reload-selectors" class="btn btn-outline btn-sm">重新加载</button>
+            <button id="btn-save-selectors" class="btn btn-primary btn-sm">保存配置</button>
+          </div>
+        </div>
+        <p class="hint-text" style="margin-bottom: 12px;">
+          若番茄作家后台网页改版导致某个按钮或输入框定位失败，可直接在此修改对应数组中的 CSS / Playwright 选择器并保存，无需改动程序代码。
+        </p>
+        <textarea id="selectors-editor" class="code-editor" spellcheck="false"></textarea>
+      </div>
+    </section>
+
+    <!-- ==================== 全局共享：实时执行进度与日志面板 ==================== -->
+    <section id="console-dock" class="card console-dock">
+      <div class="card-header">
+        <h2>实时执行进度与运行日志</h2>
+        <div class="log-controls">
+          <span id="task-state-pill" class="status-pill status-idle">空闲</span>
+          <button id="btn-toggle-console" class="btn btn-light btn-sm">收起日志</button>
+          <button id="btn-clear-logs" class="btn btn-light btn-sm">清空日志</button>
+        </div>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-bar">
+          <div id="progress-fill" class="progress-fill" style="width: 0%;"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="progress-text">等待开始任务</span>
+          <span id="progress-counts">0 / 0</span>
+        </div>
+      </div>
+
+      <div id="log-console" class="log-console">
+        <div class="log-line log-INFO">[系统] 就绪。点击右上角「打开浏览器登录」，登录成功后会自动关闭登录窗口并同步你的番茄书籍。</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 章节正文预览弹窗 -->
+  <div id="preview-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="preview-modal-title">章节预览</h3>
+        <button id="btn-close-preview" class="btn btn-light btn-sm">关闭</button>
+      </div>
+      <div id="preview-modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

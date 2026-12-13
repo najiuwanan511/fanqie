@@ -1,0 +1,1044 @@
+const state = {
+  books: [],
+  activeBookId: "",
+  bookProgress: { records: {}, last_submitted_chapter: null },
+  chapters: [],
+  selectedNums: new Set(),
+  scheduleMap: {},
+  drafts: [],
+  selectedDraftIds: new Set(),
+  draftScheduleMap: {},
+  lastLogSeq: 0,
+  lastSyncVersion: 0,
+  lastDraftSyncVersion: 0,
+  wasLoggedIn: false,
+  consoleCollapsed: false,
+  pollTimer: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+const canCreateChapter = (book) => book?.can_create_chapter === true;
+const publishedLabel = (book) => Number.isInteger(book?.published_count)
+  ? `已发 ${book.published_count} 章` : "已发章数未确认";
+
+function showToast(msg, type = "info") {
+  const box = $("#toast-container");
+  const el = document.createElement("div");
+  el.className = `toast ${type === "error" ? "toast-error" : type === "success" ? "toast-success" : ""}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+// ==================== KPI 概览刷新 ====================
+function updateKpiStrip(taskStatus = null) {
+  const book = state.books.find((b) => b.id === state.activeBookId);
+  if (book) {
+    $("#kpi-book-name").textContent = book.book_name;
+    $("#kpi-book-sub").textContent = `AI：${book.use_ai ? "是" : "否"} · ${publishedLabel(book)}`;
+    $("#onboarding-bar").classList.add("hidden");
+  } else {
+    $("#kpi-book-name").textContent = "未选择书籍";
+    $("#kpi-book-sub").textContent = "点击「一键获取书籍」自动同步";
+  }
+
+  $("#kpi-local-count").textContent = `${state.selectedNums.size} / ${state.chapters.length} 章`;
+  $("#kpi-draft-count").textContent = `${state.drafts.length} 篇`;
+
+  if (taskStatus) {
+    const label = STATE_LABELS[taskStatus.state] || taskStatus.state;
+    $("#kpi-task-state").textContent = label;
+    $("#kpi-task-sub").textContent = taskStatus.total
+      ? `进度 ${taskStatus.completed}/${taskStatus.total}（成功 ${taskStatus.succeeded}，失败 ${taskStatus.failed}）`
+      : "试跑模式默认开启以保护账号";
+  }
+}
+
+$("#btn-hide-onboarding").addEventListener("click", () => {
+  $("#onboarding-bar").classList.add("hidden");
+});
+
+$("#btn-toggle-console").addEventListener("click", () => {
+  state.consoleCollapsed = !state.consoleCollapsed;
+  $("#log-console").classList.toggle("hidden", state.consoleCollapsed);
+  $("#btn-toggle-console").textContent = state.consoleCollapsed ? "展开日志" : "收起日志";
+});
+
+$("#btn-exit-app").addEventListener("click", async () => {
+  if (!confirm("确认安全退出番茄小说自动发布工具？")) return;
+  try {
+    await apiFetch("/api/system/shutdown", { method: "POST" });
+  } catch (_) {}
+  window.close();
+});
+
+// ==================== 登录状态展示与一键获取书籍 ====================
+function renderLoginBadge(session, loginWaiting) {
+  const badge = $("#login-status-badge");
+  const loginBtn = $("#btn-open-login");
+  if (loginWaiting) {
+    badge.className = "login-badge login-wait";
+    badge.textContent = "● 等待登录中...";
+    loginBtn.textContent = "等待登录完成";
+    return;
+  }
+  if (session && session.logged_in) {
+    badge.className = "login-badge login-on";
+    badge.textContent = session.author_name ? `● 已登录：${session.author_name}` : "● 已登录";
+    loginBtn.textContent = "切换账号 / 重登";
+  } else {
+    badge.className = "login-badge login-off";
+    badge.textContent = "● 未登录";
+    loginBtn.textContent = "打开浏览器登录";
+  }
+}
+
+async function triggerSyncBooks() {
+  try {
+    const data = await apiFetch("/api/books/sync", { method: "POST" });
+    showToast(data.message || "正在获取番茄书籍列表...", "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+$("#btn-sync-books-top").addEventListener("click", triggerSyncBooks);
+$("#btn-sync-books-side").addEventListener("click", triggerSyncBooks);
+$("#btn-sync-books-tab").addEventListener("click", triggerSyncBooks);
+
+// ==================== Windows 原生文件/文件夹选择 ====================
+async function pickWindowsPath(kind, targetInputSelector, autoParse = false) {
+  try {
+    const data = await apiFetch("/api/system/pick-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind }),
+    });
+    if (data.path) {
+      $(targetInputSelector).value = data.path;
+      if (autoParse) {
+        await parseManuscriptByPath(data.path);
+      }
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+$("#btn-pick-file").addEventListener("click", () =>
+  pickWindowsPath("file", "#manuscript-path-input", true)
+);
+$("#btn-pick-folder").addEventListener("click", () =>
+  pickWindowsPath("folder", "#manuscript-path-input", true)
+);
+$("#btn-book-pick-file").addEventListener("click", () =>
+  pickWindowsPath("file", "#book-path", false)
+);
+$("#btn-book-pick-folder").addEventListener("click", () =>
+  pickWindowsPath("folder", "#book-path", false)
+);
+
+// ==================== Tab 切换 ====================
+function switchTab(tabName) {
+  $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  if (tabName === "selectors") {
+    loadSelectors();
+  }
+  if (tabName === "drafts" && state.activeBookId) {
+    loadCachedDrafts(state.activeBookId);
+  }
+}
+
+$$(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+$("#btn-goto-books").addEventListener("click", () => switchTab("books"));
+
+// ==================== 多书管理 ====================
+async function loadBooks() {
+  const data = await apiFetch("/api/books");
+  state.books = data.books || [];
+  const selectable = state.books.filter(canCreateChapter);
+  const previousBook = state.activeBookId;
+
+  const selects = [$("#active-book-select"), $("#draft-book-select")];
+  selects.forEach((select) => {
+    select.innerHTML = "";
+    select.disabled = selectable.length === 0;
+    if (selectable.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "— 暂无已确认可新建章节的作品 —";
+      select.appendChild(opt);
+    } else {
+      selectable.forEach((b) => {
+        const opt = document.createElement("option");
+        opt.value = b.id;
+        opt.textContent = `${b.book_name}（${publishedLabel(b)}）`;
+        select.appendChild(opt);
+      });
+    }
+  });
+
+  if (selectable.length === 0) {
+    state.activeBookId = "";
+  } else {
+    if (!selectable.some((b) => b.id === state.activeBookId)) {
+      state.activeBookId = selectable[0].id;
+    }
+    selects.forEach((s) => (s.value = state.activeBookId));
+  }
+
+  renderBooksList();
+  if (state.activeBookId !== previousBook) {
+    resetDraftSelection();
+  }
+  await onActiveBookChanged();
+}
+
+async function onActiveBookChanged() {
+  const book = state.books.find((b) => b.id === state.activeBookId);
+  const meta = $("#active-book-meta");
+
+  if (!book) {
+    meta.className = "book-meta empty-hint";
+    meta.textContent = "请先登录并点击「一键获取书籍」。联机确认可新建章节后，作品才会出现在选书列表。";
+    state.bookProgress = { records: {}, last_submitted_chapter: null };
+    renderChapterTable();
+    updateKpiStrip();
+    return;
+  }
+
+  $("#active-book-select").value = book.id;
+  $("#draft-book-select").value = book.id;
+
+  state.bookProgress = await apiFetch(`/api/books/${book.id}/progress`);
+  meta.className = "book-meta";
+  meta.innerHTML = `
+    <div class="meta-full"><strong>防发串书名：</strong>${escapeHtml(book.book_name)}</div>
+    <div><strong>默认分卷：</strong>${escapeHtml(book.default_volume || "沿用默认")}</div>
+    <div><strong>使用 AI：</strong>${book.use_ai ? "是" : "否"}</div>
+    <div class="meta-full"><strong>本地进度：</strong>已记录 ${Object.keys(state.bookProgress.records || {}).length} 章${
+      state.bookProgress.last_submitted_chapter ? `（上次提交：第 ${state.bookProgress.last_submitted_chapter} 章）` : ""
+    }</div>
+  `;
+
+  if (book.default_manuscript_path) {
+    $("#manuscript-path-input").value = book.default_manuscript_path;
+  }
+
+  renderChapterTable();
+  updateKpiStrip();
+}
+
+$("#active-book-select").addEventListener("change", async (e) => {
+  resetDraftSelection();
+  state.activeBookId = e.target.value;
+  await onActiveBookChanged();
+});
+
+$("#draft-book-select").addEventListener("change", async (e) => {
+  resetDraftSelection();
+  state.activeBookId = e.target.value;
+  await onActiveBookChanged();
+  await loadCachedDrafts(state.activeBookId);
+});
+
+function renderBooksList() {
+  $("#books-count-badge").textContent = `${state.books.length} 本`;
+  const list = $("#books-list");
+  if (state.books.length === 0) {
+    list.innerHTML = `<div class="empty-hint">暂无书籍，可点击上方「一键获取番茄书籍」自动导入，或在左侧手动填写。</div>`;
+    return;
+  }
+
+  list.innerHTML = state.books
+    .map(
+      (b) => `
+    <div class="book-item">
+      <div>
+        <h3>${escapeHtml(b.book_name)} ${
+        b.id === state.activeBookId ? '<span class="badge badge-info">当前使用</span>' : ""
+      }</h3>
+        <p>后台链接：${escapeHtml(b.writer_url)}</p>
+        <p>分卷：${escapeHtml(b.default_volume || "默认")} ｜ 使用AI：${
+        b.use_ai ? "是" : "否"
+        } ｜ ${publishedLabel(b)} ｜ ${canCreateChapter(b) ? "可新建章节" : b.can_create_chapter === false ? "不可新建章节" : "新建章节权限未确认"}</p>
+        ${b.default_manuscript_path ? `<p>默认稿件：${escapeHtml(b.default_manuscript_path)}</p>` : ""}
+      </div>
+      <div class="book-item-actions">
+        <button class="btn btn-light btn-sm" onclick="selectBook('${b.id}')" ${canCreateChapter(b) ? "" : "disabled"}>切换</button>
+        <button class="btn btn-outline btn-sm" onclick="editBook('${b.id}')">编辑</button>
+        <button class="btn btn-light btn-sm" onclick="clearBookProgress('${b.id}')">清进度</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteBook('${b.id}')">删除</button>
+      </div>
+    </div>
+  `
+    )
+    .join("");
+}
+
+window.selectBook = async (bookId) => {
+  if (!canCreateChapter(state.books.find((b) => b.id === bookId))) return;
+  if (state.activeBookId !== bookId) resetDraftSelection();
+  state.activeBookId = bookId;
+  await onActiveBookChanged();
+  renderBooksList();
+  switchTab("workspace");
+  showToast("已切换当前书籍", "success");
+};
+
+window.editBook = (bookId) => {
+  const b = state.books.find((item) => item.id === bookId);
+  if (!b) return;
+  $("#book-form-title").textContent = `编辑书籍：${b.book_name}`;
+  $("#book-id").value = b.id;
+  $("#book-name").value = b.book_name;
+  $("#book-url").value = b.writer_url;
+  $("#book-volume").value = b.default_volume || "";
+  $("#book-use-ai").value = b.use_ai ? "true" : "false";
+  $("#book-path").value = b.default_manuscript_path || "";
+  $("#book-last-ch").value = b.expected_last_chapter || "";
+  $("#book-strict-last").checked = !!b.strict_last_chapter_check;
+};
+
+window.deleteBook = async (bookId) => {
+  if (!confirm("确认删除该书籍配置？（不会删除本地稿件文件）")) return;
+  try {
+    await apiFetch(`/api/books/${bookId}`, { method: "DELETE" });
+    showToast("已删除书籍配置", "success");
+    await loadBooks();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.clearBookProgress = async (bookId) => {
+  if (!confirm("确认清空该书的本地发布进度记录？")) return;
+  try {
+    await apiFetch(`/api/books/${bookId}/progress/clear`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chapter_nums: null }),
+    });
+    showToast("已清空该书本地发布进度", "success");
+    await loadBooks();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+function resetBookForm() {
+  $("#book-form-title").textContent = "添加新书籍";
+  $("#book-form").reset();
+  $("#book-id").value = "";
+}
+
+$("#btn-reset-book-form").addEventListener("click", resetBookForm);
+
+$("#book-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    id: $("#book-id").value || null,
+    book_name: $("#book-name").value.trim(),
+    writer_url: $("#book-url").value.trim(),
+    default_volume: $("#book-volume").value.trim(),
+    use_ai: $("#book-use-ai").value === "true",
+    default_manuscript_path: $("#book-path").value.trim(),
+    expected_last_chapter: $("#book-last-ch").value.trim(),
+    strict_last_chapter_check: $("#book-strict-last").checked,
+  };
+  try {
+    const res = await apiFetch("/api/books", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.activeBookId = res.book.id;
+    resetBookForm();
+    await loadBooks();
+    showToast("书籍配置已保存", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+// ==================== 草稿箱定时发布 ====================
+function resetDraftSelection() {
+  state.drafts = [];
+  state.draftScheduleMap = {};
+  state.selectedDraftIds.clear();
+  renderDraftTable();
+}
+
+async function loadCachedDrafts(bookId) {
+  if (!bookId) return;
+  try {
+    const data = await apiFetch(`/api/books/${bookId}/drafts`);
+    if (state.activeBookId !== bookId) return;
+    state.drafts = data.drafts || [];
+    state.draftScheduleMap = {};
+    state.selectedDraftIds.clear();
+    state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
+    renderDraftTable();
+    updateKpiStrip();
+  } catch (_) {}
+}
+
+$("#btn-fetch-drafts").addEventListener("click", async () => {
+  if (!state.activeBookId) {
+    showToast("请先选择一本书籍", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch(`/api/books/${state.activeBookId}/drafts/fetch`, { method: "POST" });
+    showToast(data.message || "正在拉取草稿箱...", "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+function renderDraftTable() {
+  const tbody = $("#draft-tbody");
+  $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
+
+  if (state.drafts.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱</td></tr>`;
+    $("#chk-draft-master").checked = false;
+    return;
+  }
+
+  tbody.innerHTML = state.drafts
+    .map((d) => {
+      const checked = state.selectedDraftIds.has(d.draft_id) ? "checked" : "";
+      const sched = state.draftScheduleMap[d.draft_id];
+      return `
+        <tr>
+          <td><input type="checkbox" class="chk-draft" data-id="${escapeHtml(d.draft_id)}" ${checked} /></td>
+          <td>第 ${d.chapter_num} 章</td>
+          <td>${escapeHtml(d.title)}</td>
+          <td>${d.word_count || "—"}</td>
+          <td>${sched ? escapeHtml(sched.publish_date) : "—"}</td>
+          <td>${sched ? escapeHtml(sched.publish_time) : "—"}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  $$(".chk-draft").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const id = e.target.dataset.id;
+      if (e.target.checked) state.selectedDraftIds.add(id);
+      else state.selectedDraftIds.delete(id);
+      $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
+    });
+  });
+
+  $("#chk-draft-master").checked =
+    state.drafts.length > 0 && state.selectedDraftIds.size === state.drafts.length;
+}
+
+$("#chk-draft-master").addEventListener("change", (e) => {
+  state.selectedDraftIds.clear();
+  if (e.target.checked) {
+    state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
+  }
+  renderDraftTable();
+});
+
+$("#btn-draft-select-all").addEventListener("click", () => {
+  state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
+  renderDraftTable();
+});
+
+$("#btn-draft-select-none").addEventListener("click", () => {
+  state.selectedDraftIds.clear();
+  renderDraftTable();
+});
+
+$("#btn-draft-select-first-n").addEventListener("click", () => {
+  const n = Math.max(1, Number($("#draft-per-day").value || 2));
+  state.selectedDraftIds.clear();
+  state.drafts.slice(0, n).forEach((d) => state.selectedDraftIds.add(d.draft_id));
+  renderDraftTable();
+  showToast(`已勾选前 ${Math.min(n, state.drafts.length)} 篇草稿`, "success");
+});
+
+function getSelectedDraftsForRun() {
+  let list = state.drafts.filter((d) => state.selectedDraftIds.has(d.draft_id));
+  const limit = Number($("#draft-batch-limit").value || 0);
+  if (limit > 0) {
+    list = list.slice(0, limit);
+  }
+  return list.map((d) => {
+    const sched = state.draftScheduleMap[d.draft_id];
+    return sched
+      ? { ...d, publish_date: sched.publish_date, publish_time: sched.publish_time, scheduled_at: sched.scheduled_at }
+      : { ...d };
+  });
+}
+
+$("#btn-draft-preview-schedule").addEventListener("click", async () => {
+  const selected = getSelectedDraftsForRun();
+  if (selected.length === 0) {
+    showToast("请先拉取并勾选草稿箱文章", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch("/api/schedule/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chapters: selected,
+        start_date: $("#draft-start-date").value,
+        chapters_per_day: Number($("#draft-per-day").value || 2),
+        time_slots: $("#draft-time-slots").value,
+      }),
+    });
+    state.draftScheduleMap = {};
+    const rows = data.schedule || [];
+    rows.forEach((item, idx) => {
+      const target = selected[idx];
+      if (target) {
+        state.draftScheduleMap[target.draft_id] = item;
+      }
+    });
+    renderDraftTable();
+    showToast(`已为 ${rows.length} 篇草稿生成定时发布排期`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+$("#btn-start-draft-schedule").addEventListener("click", async () => {
+  if (!state.activeBookId) {
+    showToast("请先选择书籍", "error");
+    return;
+  }
+  const selected = getSelectedDraftsForRun();
+  if (selected.length === 0) {
+    showToast("请至少勾选一篇草稿", "error");
+    return;
+  }
+  if (selected.some((d) => !d.publish_date || !d.publish_time)) {
+    showToast("请先点击「生成草稿箱排期预览」确认每篇草稿的定时发布时间！", "error");
+    return;
+  }
+
+  const dryRun = $("#draft-dry-run-toggle").checked;
+  if (!dryRun && !confirm(`确认正式将这 ${selected.length} 篇草稿设置为定时发布？`)) {
+    return;
+  }
+
+  try {
+    await apiFetch("/api/tasks/start-draft-schedule", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book_id: state.activeBookId,
+        drafts: selected,
+        dry_run: dryRun,
+        min_delay: Number($("#delay-min").value || 5),
+        max_delay: Number($("#delay-max").value || 15),
+        teaser_keywords: $("#draft-teaser").value || "",
+      }),
+    });
+    $("#alarm-banner").classList.add("hidden");
+    showToast("草稿箱定时发布任务已启动，可在下方实时控制台查看进度", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+$("#btn-draft-pause").addEventListener("click", () => apiFetch("/api/tasks/pause", { method: "POST" }));
+$("#btn-draft-resume").addEventListener("click", () => apiFetch("/api/tasks/resume", { method: "POST" }));
+$("#btn-draft-stop").addEventListener("click", () => apiFetch("/api/tasks/stop", { method: "POST" }));
+
+// ==================== 本地稿件解析与章节选择 ====================
+function setParsedChapters(chapters) {
+  state.chapters = chapters || [];
+  state.scheduleMap = {};
+  state.selectedNums.clear();
+
+  const records = state.bookProgress.records || {};
+  state.chapters.forEach((ch) => {
+    const rec = records[String(ch.chapter_num)];
+    if (!rec || rec.status !== "success") {
+      state.selectedNums.add(ch.chapter_num);
+    }
+  });
+
+  $("#schedule-preview-card").classList.add("hidden");
+  renderChapterTable();
+  updateKpiStrip();
+}
+
+async function parseManuscriptByPath(path) {
+  if (!path) {
+    showToast("请输入本地 .txt 文件或文件夹路径", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch("/api/manuscript/parse-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    setParsedChapters(data.chapters);
+    showToast(`解析成功，共识别 ${data.count} 章`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+$("#btn-parse-path").addEventListener("click", () => {
+  parseManuscriptByPath($("#manuscript-path-input").value.trim());
+});
+
+$("#manuscript-file-input").addEventListener("change", async (e) => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  const formData = new FormData();
+  for (const f of files) {
+    formData.append("files", f);
+  }
+  try {
+    const data = await apiFetch("/api/manuscript/upload", {
+      method: "POST",
+      body: formData,
+    });
+    setParsedChapters(data.chapters);
+    showToast(`上传解析成功，共识别 ${data.count} 章`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    e.target.value = "";
+  }
+});
+
+function renderChapterTable() {
+  const tbody = $("#chapter-tbody");
+  const records = state.bookProgress.records || {};
+  $("#chapter-summary").textContent = `共 ${state.chapters.length} 章 · 已选 ${state.selectedNums.size} 章`;
+  updateKpiStrip();
+
+  if (state.chapters.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">点击上方「选文件」或「选文件夹」导入本地 .txt 稿件，系统将自动切分章号与标题</td></tr>`;
+    $("#chk-master").checked = false;
+    return;
+  }
+
+  tbody.innerHTML = state.chapters
+    .map((ch) => {
+      const num = ch.chapter_num;
+      const checked = state.selectedNums.has(num) ? "checked" : "";
+      const rec = records[String(num)];
+      let statusBadge = `<span class="badge">未发布</span>`;
+      if (rec) {
+        if (rec.status === "success") {
+          const modeLabel =
+            rec.mode === "draft" ? "已存草稿" : rec.mode === "scheduled" ? "已定时" : "已发布";
+          statusBadge = `<span class="badge badge-success" title="${escapeHtml(rec.updated_at || "")}">${modeLabel}</span>`;
+        } else if (rec.status === "dry_run") {
+          statusBadge = `<span class="badge badge-warn">试跑通过</span>`;
+        } else if (rec.status === "failed") {
+          statusBadge = `<span class="badge badge-danger" title="${escapeHtml(rec.message || "")}">失败</span>`;
+        }
+      }
+      const sched = state.scheduleMap[num];
+      const schedText = sched ? sched.scheduled_at : rec && rec.scheduled_at ? rec.scheduled_at : "—";
+
+      return `
+        <tr>
+          <td><input type="checkbox" class="chk-chapter" data-num="${num}" ${checked} /></td>
+          <td>第 ${num} 章</td>
+          <td>${escapeHtml(ch.title)}</td>
+          <td>${ch.word_count}</td>
+          <td>${statusBadge}</td>
+          <td>${escapeHtml(schedText)}</td>
+          <td><button class="btn btn-light btn-sm" onclick="previewChapter(${num})">预览</button></td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  $$(".chk-chapter").forEach((cb) => {
+    cb.addEventListener("change", (e) => {
+      const n = Number(e.target.dataset.num);
+      if (e.target.checked) state.selectedNums.add(n);
+      else state.selectedNums.delete(n);
+      $("#chapter-summary").textContent = `共 ${state.chapters.length} 章 · 已选 ${state.selectedNums.size} 章`;
+      updateKpiStrip();
+    });
+  });
+
+  $("#chk-master").checked =
+    state.chapters.length > 0 && state.selectedNums.size === state.chapters.length;
+}
+
+$("#chk-master").addEventListener("change", (e) => {
+  state.selectedNums.clear();
+  if (e.target.checked) {
+    state.chapters.forEach((c) => state.selectedNums.add(c.chapter_num));
+  }
+  renderChapterTable();
+});
+
+$("#btn-select-all").addEventListener("click", () => {
+  state.chapters.forEach((c) => state.selectedNums.add(c.chapter_num));
+  renderChapterTable();
+});
+
+$("#btn-select-none").addEventListener("click", () => {
+  state.selectedNums.clear();
+  renderChapterTable();
+});
+
+$("#btn-select-unpublished").addEventListener("click", () => {
+  const records = state.bookProgress.records || {};
+  state.selectedNums.clear();
+  state.chapters.forEach((c) => {
+    const rec = records[String(c.chapter_num)];
+    if (!rec || rec.status !== "success") state.selectedNums.add(c.chapter_num);
+  });
+  renderChapterTable();
+});
+
+$("#btn-select-failed").addEventListener("click", () => {
+  const records = state.bookProgress.records || {};
+  state.selectedNums.clear();
+  state.chapters.forEach((c) => {
+    const rec = records[String(c.chapter_num)];
+    if (rec && rec.status === "failed") state.selectedNums.add(c.chapter_num);
+  });
+  renderChapterTable();
+  if (state.selectedNums.size === 0) {
+    showToast("当前没有失败记录的章节");
+  }
+});
+
+$("#btn-apply-range").addEventListener("click", async () => {
+  const expr = $("#chapter-range-input").value.trim();
+  if (!expr) return;
+  try {
+    const data = await apiFetch("/api/chapters/parse-range", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expr }),
+    });
+    const allowed = new Set(data.chapter_nums);
+    state.selectedNums.clear();
+    state.chapters.forEach((c) => {
+      if (allowed.has(c.chapter_num)) state.selectedNums.add(c.chapter_num);
+    });
+    renderChapterTable();
+    showToast(`已按区间勾选 ${state.selectedNums.size} 章`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+window.previewChapter = (num) => {
+  const ch = state.chapters.find((c) => c.chapter_num === num);
+  if (!ch) return;
+  $("#preview-modal-title").textContent = `第 ${ch.chapter_num} 章：${ch.title}（${ch.word_count} 字）`;
+  $("#preview-modal-body").textContent = ch.content;
+  $("#preview-modal").classList.remove("hidden");
+};
+
+$("#btn-close-preview").addEventListener("click", () => $("#preview-modal").classList.add("hidden"));
+$(".modal-backdrop").addEventListener("click", () => $("#preview-modal").classList.add("hidden"));
+
+// ==================== 模式切换与定时排期 ====================
+function getSelectedMode() {
+  const checked = document.querySelector('input[name="publish-mode"]:checked');
+  return checked ? checked.value : "draft";
+}
+
+$$('input[name="publish-mode"]').forEach((r) => {
+  r.addEventListener("change", () => {
+    const isSched = getSelectedMode() === "scheduled";
+    $("#schedule-config").classList.toggle("hidden", !isSched);
+    if (!isSched) {
+      $("#schedule-preview-card").classList.add("hidden");
+    }
+  });
+});
+
+function initDefaultDate() {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const tomorrow = `${yyyy}-${mm}-${dd}`;
+  $("#sched-start-date").value = tomorrow;
+  $("#draft-start-date").value = tomorrow;
+}
+
+function getSelectedChapters() {
+  return state.chapters
+    .filter((c) => state.selectedNums.has(c.chapter_num))
+    .map((c) => {
+      const sched = state.scheduleMap[c.chapter_num];
+      return sched
+        ? { ...c, publish_date: sched.publish_date, publish_time: sched.publish_time, scheduled_at: sched.scheduled_at }
+        : { ...c };
+    });
+}
+
+$("#btn-generate-schedule").addEventListener("click", async () => {
+  const selected = getSelectedChapters();
+  if (selected.length === 0) {
+    showToast("请先勾选需要排期的章节", "error");
+    return;
+  }
+  try {
+    const data = await apiFetch("/api/schedule/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chapters: selected,
+        start_date: $("#sched-start-date").value,
+        chapters_per_day: Number($("#sched-per-day").value || 2),
+        time_slots: $("#sched-time-slots").value,
+      }),
+    });
+    state.scheduleMap = {};
+    const rows = data.schedule || [];
+    rows.forEach((item) => {
+      state.scheduleMap[item.chapter_num] = item;
+    });
+
+    $("#schedule-preview-count").textContent = `${rows.length} 章`;
+    $("#schedule-preview-tbody").innerHTML = rows
+      .map(
+        (r) => `
+      <tr>
+        <td>第 ${r.chapter_num} 章</td>
+        <td>${escapeHtml(r.title)}</td>
+        <td>${escapeHtml(r.publish_date)}</td>
+        <td>${escapeHtml(r.publish_time)}</td>
+      </tr>
+    `
+      )
+      .join("");
+    $("#schedule-preview-card").classList.remove("hidden");
+    renderChapterTable();
+    showToast(`已生成 ${rows.length} 章定时排期预览表`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+// ==================== 浏览器登录与任务控制 ====================
+$("#btn-open-login").addEventListener("click", async () => {
+  try {
+    const data = await apiFetch("/api/browser/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: null }),
+    });
+    showToast(data.message || "已启动登录浏览器", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+$("#btn-start-task").addEventListener("click", async () => {
+  if (!state.activeBookId) {
+    showToast("请先选择或添加一本书籍", "error");
+    return;
+  }
+  const mode = getSelectedMode();
+  const selected = getSelectedChapters();
+  if (selected.length === 0) {
+    showToast("请至少勾选一个章节", "error");
+    return;
+  }
+  if (mode === "scheduled") {
+    const missingSched = selected.some((c) => !c.publish_date || !c.publish_time);
+    if (missingSched) {
+      showToast("定时发布模式下，请先点击「生成排期预览表」确认排期！", "error");
+      return;
+    }
+  }
+
+  const dryRun = $("#dry-run-toggle").checked;
+  if (!dryRun && !confirm(`确认正式执行？\n模式：${mode}\n章节数：${selected.length} 章`)) {
+    return;
+  }
+
+  try {
+    await apiFetch("/api/tasks/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        book_id: state.activeBookId,
+        chapters: selected,
+        mode,
+        dry_run: dryRun,
+        min_delay: Number($("#delay-min").value || 5),
+        max_delay: Number($("#delay-max").value || 15),
+        teaser_keywords: $("#sched-teaser").value || "",
+      }),
+    });
+    $("#alarm-banner").classList.add("hidden");
+    showToast("任务已启动", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+});
+
+$("#btn-pause-task").addEventListener("click", () => apiFetch("/api/tasks/pause", { method: "POST" }));
+$("#btn-resume-task").addEventListener("click", () => apiFetch("/api/tasks/resume", { method: "POST" }));
+$("#btn-stop-task").addEventListener("click", () => apiFetch("/api/tasks/stop", { method: "POST" }));
+$("#btn-close-alarm").addEventListener("click", () => $("#alarm-banner").classList.add("hidden"));
+$("#btn-clear-logs").addEventListener("click", () => {
+  $("#log-console").innerHTML = "";
+});
+
+// ==================== 轮询状态与实时日志 ====================
+const STATE_LABELS = {
+  idle: "空闲",
+  running: "运行中",
+  paused: "已暂停",
+  stopped: "已停止",
+  completed: "已完成",
+  error: "异常终止",
+  alarm: "防发串报警",
+};
+
+let prevTaskState = "idle";
+const LOG_LEVELS = { DEBUG: "调试", INFO: "信息", SUCCESS: "成功", WARN: "警告", ERROR: "错误" };
+
+async function pollStatus() {
+  try {
+    const data = await apiFetch(`/api/tasks/status?after_seq=${state.lastLogSeq}`);
+    const st = data.status;
+    const logs = data.logs || [];
+
+    renderLoginBadge(st.session, st.login_waiting);
+    if (st.session && st.session.logged_in && !state.wasLoggedIn) {
+      state.wasLoggedIn = true;
+      const who = st.session.author_name ? `（${st.session.author_name}）` : "";
+      showToast(`番茄作家专区登录成功${who}！`, "success");
+    } else if (st.session && !st.session.logged_in) {
+      state.wasLoggedIn = false;
+    }
+
+    if (st.books_sync_version && st.books_sync_version !== state.lastSyncVersion) {
+      state.lastSyncVersion = st.books_sync_version;
+      await loadBooks();
+      showToast("书籍列表已同步更新！", "success");
+    }
+
+    if (st.draft_sync_version && st.draft_sync_version !== state.lastDraftSyncVersion) {
+      state.lastDraftSyncVersion = st.draft_sync_version;
+      if (state.activeBookId) {
+        await loadCachedDrafts(state.activeBookId);
+        showToast("草稿箱文章已拉取完成！", "success");
+      }
+    }
+
+    if (logs.length > 0) {
+      const consoleEl = $("#log-console");
+      logs.forEach((l) => {
+        state.lastLogSeq = Math.max(state.lastLogSeq, Number(l.seq));
+        const div = document.createElement("div");
+        div.className = `log-line log-${l.level}`;
+        div.textContent = `[${l.time}] [${LOG_LEVELS[l.level] || "系统"}] ${l.message}`;
+        consoleEl.appendChild(div);
+      });
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+
+    const pill = $("#task-state-pill");
+    pill.textContent = STATE_LABELS[st.state] || st.state;
+    pill.className = `status-pill status-${st.state}`;
+    updateKpiStrip(st);
+
+    $("#progress-fill").style.width = `${st.progress_percent || 0}%`;
+    $("#progress-counts").textContent = `${st.completed} / ${st.total}（成功 ${st.succeeded}，失败 ${st.failed}）`;
+    $("#progress-text").textContent = st.current_chapter
+      ? `当前处理：第 ${st.current_chapter} 章《${st.current_title}》`
+      : "等待开始任务";
+
+    const isRunning = st.state === "running";
+    const isPaused = st.state === "paused";
+    $("#btn-start-task").disabled = isRunning || isPaused;
+    $("#btn-pause-task").disabled = !isRunning;
+    $("#btn-resume-task").disabled = !isPaused;
+    $("#btn-stop-task").disabled = !(isRunning || isPaused);
+
+    if (st.state === "alarm" && st.alarm_message) {
+      $("#alarm-text").textContent = st.alarm_message;
+      $("#alarm-banner").classList.remove("hidden");
+    }
+
+    if (prevTaskState === "running" && st.state !== "running") {
+      await loadBooks();
+    } else if (isRunning && logs.some((l) => l.level === "SUCCESS" || l.level === "ERROR")) {
+      if (state.activeBookId) {
+        state.bookProgress = await apiFetch(`/api/books/${state.activeBookId}/progress`);
+        renderChapterTable();
+      }
+    }
+    prevTaskState = st.state;
+  } catch (_) {}
+}
+
+// ==================== 选择器配置编辑 ====================
+async function loadSelectors() {
+  try {
+    const data = await apiFetch("/api/selectors");
+    $("#selectors-editor").value = JSON.stringify(data.selectors, null, 2);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+$("#btn-reload-selectors").addEventListener("click", loadSelectors);
+
+$("#btn-save-selectors").addEventListener("click", async () => {
+  try {
+    const parsed = JSON.parse($("#selectors-editor").value);
+    await apiFetch("/api/selectors", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed),
+    });
+    showToast("选择器配置已保存并立即生效", "success");
+  } catch (err) {
+    showToast(`JSON 格式或保存错误：${err.message}`, "error");
+  }
+});
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+initDefaultDate();
+loadBooks();
+apiFetch("/api/session")
+  .then((s) => {
+    state.wasLoggedIn = !!s.logged_in;
+    renderLoginBadge(s, false);
+  })
+  .catch(() => {});
+state.pollTimer = setInterval(pollStatus, 1000);

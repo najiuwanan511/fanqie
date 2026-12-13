@@ -1,0 +1,12 @@
+[
+  {
+    "id": "book_demo_001",
+    "book_name": "示例书籍（请修改为你的真实书名）",
+    "writer_url": "https://fanqienovel.com/main/writer/book-manage",
+    "default_volume": "第一卷",
+    "use_ai": false,
+    "default_manuscript_path": "",
+    "expected_last_chapter": "",
+    "strict_last_chapter_check": false
+  }
+]

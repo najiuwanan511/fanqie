@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="番茄小说自动发布工具" Manufacturer="Fanqie Publisher" Version="1.6.1"
+           UpgradeCode="B63F330C-E55C-46AF-AD58-925969E063A3" Scope="perUser"
+           Language="2052" Codepage="936" InstallerVersion="500" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="已安装更新的版本。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+    <Icon Id="AppIcon" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.SetupNotice)" />
+    <Feature Id="MainFeature" Title="番茄小说自动发布工具" Level="1">
+      <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="C0CC4609-7016-4EA4-B8E8-3DC43ABB98C8">
+        <Shortcut Id="DesktopLink" Name="番茄小说自动发布工具" Target="[INSTALLFOLDER]FanqiePublisher.exe"
+                  Description="番茄小说自动发布工具" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\FanqiePublisher\Installer" Name="DesktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="FanqiePublisher" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="番茄小说自动发布工具">
+        <Component Id="ApplicationShortcut" Guid="DA54EB03-4F22-4BDA-9885-F3EEED666EC9">
+          <Shortcut Id="StartMenuLink" Name="番茄小说自动发布工具" Target="[INSTALLFOLDER]FanqiePublisher.exe"
+                    Description="番茄小说自动发布工具" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+          <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\FanqiePublisher\Installer" Name="Installed"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.BundleDir)\**" />
+    </ComponentGroup>
+  </Package>
+</Wix>

@@ -1,0 +1,37 @@
+name: Build Windows Desktop Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Build Windows desktop bundle
+        shell: pwsh
+        run: ./build_portable.ps1 -Python python
+
+      - name: Build Windows MSI
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path .wix-tools
+          ./build_installer.ps1 -Wix ./.wix-tools/wix.exe
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: FanqiePublisher-Windows-x64
+          path: dist/FanqiePublisher-Windows-x64.msi
+          compression-level: 0
+          if-no-files-found: error

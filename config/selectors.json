@@ -1,0 +1,166 @@
+{
+  "_comment": "番茄小说作家专区页面控件定位配置文件。每个字段支持配置多个候选选择器（按顺序依次尝试），网页改版时只需修改此文件并保存，无需改动程序代码。",
+  "urls": {
+    "writer_home": "https://fanqienovel.com/main/writer/book-manage",
+    "login_check_keywords": [
+      "login",
+      "passport"
+    ]
+  },
+  "anti_mixup": {
+    "book_title_selectors": [
+      ".publish-header-book-name",
+      ".editor-header .book-name",
+      "header .book-name",
+      "[class*='book-name']",
+      "[class*='bookName']",
+      "[class*='header'] [class*='title']"
+    ],
+    "last_submitted_selectors": [
+      "[class*='last-chapter']",
+      "[class*='lastChapter']",
+      ":text('上次提交')",
+      "span:has-text('上次提交')",
+      "div:has-text('上次提交')"
+    ]
+  },
+  "navigation": {
+    "new_chapter_button": [
+      "button:has-text('新建章节')",
+      "a:has-text('新建章节')",
+      "button:has-text('创建章节')",
+      "button:has-text('去写作')",
+      "a:has-text('去写作')"
+    ],
+    "volume_dropdown": [
+      "[class*='volume'] .arco-select-view",
+      "[class*='volume'] .byte-select",
+      "div:has-text('选择分卷') >> nth=-1",
+      "[placeholder*='分卷']"
+    ],
+    "volume_option_template": "li:has-text('{volume}'), [role='option']:has-text('{volume}'), .arco-select-option:has-text('{volume}')"
+  },
+  "draft_box": {
+    "draft_tab_button": [
+      "div[role='tab']:has-text('草稿箱')",
+      "button:has-text('草稿箱')",
+      "a:has-text('草稿箱')",
+      "span:has-text('草稿箱')"
+    ],
+    "draft_edit_button": [
+      "a:has-text('编辑')",
+      "button:has-text('编辑')",
+      "a:has-text('继续写作')",
+      "button:has-text('继续写作')"
+    ]
+  },
+  "editor": {
+    "chapter_number_input": [
+      "input[placeholder*='章节序号']",
+      "input[placeholder*='章号']",
+      ".chapter-num input",
+      "[class*='chapter-index'] input",
+      "div:has-text('第') >> input >> nth=0"
+    ],
+    "chapter_title_input": [
+      "input[placeholder*='请输入章节名称']",
+      "input[placeholder*='请输入标题']",
+      "input[placeholder*='章节标题']",
+      "input[placeholder*='章节名']",
+      "textarea[placeholder*='章节名']",
+      "textarea[placeholder*='标题']",
+      "[contenteditable='true'][data-placeholder*='标题']",
+      "[role='textbox'][aria-label*='标题']",
+      "input[aria-label*='标题']",
+      ".chapter-title input",
+      ".chapter-title textarea",
+      "[class*='title-input'] input"
+    ],
+    "content_editor": [
+      ".ProseMirror[contenteditable='true']",
+      "[contenteditable='true'][class*='editor']",
+      "[contenteditable='true'][role='textbox']",
+      "[contenteditable='true'][data-placeholder*='正文']",
+      "[contenteditable='true']",
+      "textarea[placeholder*='正文']",
+      "textarea[placeholder*='请输入']"
+    ],
+    "save_draft_button": [
+      "button:has-text('存草稿')",
+      "button:has-text('保存草稿')",
+      "span:has-text('存草稿')"
+    ],
+    "next_step_button": [
+      "button:has-text('下一步')",
+      "button:has-text('发布')",
+      "span:has-text('下一步')"
+    ]
+  },
+  "publish_modal": {
+    "modal_container": [
+      ".arco-modal:has-text('发布设置')",
+      ".byte-modal:has-text('发布设置')",
+      "[role='dialog']:has-text('发布设置')",
+      ".ant-modal:has-text('发布设置')",
+      "div:has-text('发布设置'):has(button:has-text('确认发布'))"
+    ],
+    "ai_yes_radio": [
+      "label:has-text('是'):near(:text('是否使用AI'))",
+      "label:has-text('是'):near(:text('是否使用 AI'))",
+      "label:has-text('使用AI')",
+      "[class*='ai'] label:has-text('是')"
+    ],
+    "ai_no_radio": [
+      "label:has-text('否'):near(:text('是否使用AI'))",
+      "label:has-text('否'):near(:text('是否使用 AI'))",
+      "label:has-text('未使用AI')",
+      "[class*='ai'] label:has-text('否')"
+    ],
+    "scheduled_switch": [
+      "button[role='switch']:near(:text('定时发布'))",
+      ".arco-switch:near(:text('定时发布'))",
+      ".byte-switch:near(:text('定时发布'))",
+      "input[type='checkbox']:near(:text('定时发布'))",
+      "label:has-text('定时发布') button[role='switch']"
+    ],
+    "schedule_date_input": [
+      "input[placeholder*='日期']",
+      "input[placeholder*='YYYY-MM-DD']",
+      "input[placeholder*='年-月-日']",
+      "[class*='date-picker'] input",
+      ".arco-picker input >> nth=0"
+    ],
+    "schedule_time_input": [
+      "input[placeholder*='时间']",
+      "input[placeholder*='HH:MM']",
+      "input[placeholder*='时:分']",
+      "[class*='time-picker'] input",
+      ".arco-picker input >> nth=1"
+    ],
+    "teaser_keywords_input": [
+      "input[placeholder*='预告关键词']",
+      "input[placeholder*='关键词']",
+      "textarea[placeholder*='预告']"
+    ],
+    "confirm_publish_button": [
+      "button:has-text('确认发布')",
+      "button:has-text('确定发布')",
+      "button:has-text('确认定时发布')",
+      "button.arco-btn-primary:has-text('确认')"
+    ],
+    "success_toast": [
+      ":text('发布成功')",
+      ":text('定时发布成功')",
+      ":text('保存成功')",
+      ":text('已存草稿')",
+      ".arco-message-success",
+      ".byte-message-success"
+    ]
+  },
+  "timeouts_ms": {
+    "page_load": 30000,
+    "element_wait": 10000,
+    "modal_wait": 8000,
+    "after_submit_wait": 3000
+  }
+}
