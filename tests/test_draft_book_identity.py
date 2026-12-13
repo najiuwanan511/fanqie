@@ -2,6 +2,7 @@
 from html import escape
 import os
 import unittest
+from urllib.parse import quote
 
 from app.automator import AntiMixupError, EditorNavigationError, FanqieAutomator
 from test_release_163 import CONFIG, DRAFT_TAB, EDIT_PATH, THREE_FIELDS, URL
@@ -98,6 +99,24 @@ class DraftBookIdentity(unittest.TestCase):
         with self.assertRaisesRegex(EditorNavigationError, "作品不一致"):
             self.run_draft()
         self.assertEqual(self.editor_requests, 0)
+
+    def test_site_draft_tab_canonical_url_keeps_book_identity(self):
+        tab = DRAFT_TAB.replace('hidden=false"', "hidden=false;history.replaceState({},'',"
+                                f"'/main/writer/chapter-manage/123456&{quote(BOOK['book_name'])}')\"")
+        self.setup_draft(tab=tab)
+        self.assertEqual(self.run_draft(), "dry_run")
+        self.assertEqual(self.editor_requests, 1)
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), 0)
+
+    def test_canonical_url_with_wrong_id_or_title_stops_before_edit(self):
+        for book_id, title in (("123457", BOOK["book_name"]), ("123456", "另一本小说")):
+            with self.subTest(book_id=book_id, title=title):
+                path = f"/main/writer/chapter-manage/{book_id}&{quote(title)}"
+                tab = DRAFT_TAB.replace('hidden=false"', f"hidden=false;history.replaceState({{}},'','{path}')\"")
+                self.setup_draft(tab=tab)
+                with self.assertRaisesRegex(EditorNavigationError, "作品不一致"):
+                    self.run_draft()
+                self.assertEqual(self.editor_requests, 0)
 
     def test_pagination_switching_books_stops_before_edit(self):
         script = ("history.pushState({},'', '/main/writer/chapter-manage/654321');"
