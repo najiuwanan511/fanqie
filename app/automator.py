@@ -18,7 +18,7 @@ from functools import wraps
 from pathlib import Path
 from hashlib import sha256
 from typing import Any, Deque, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import catalog, storage
 
@@ -69,7 +69,7 @@ def check_book_name_match(expected_book_name: str, observed_text: str) -> bool:
     obs = normalize_book_name(observed_text)
     if not exp or not obs:
         return False
-    return exp == obs or exp in obs
+    return exp == obs
 
 
 def _has_fanqie_auth_cookies(ctx: Any) -> bool:
@@ -338,6 +338,11 @@ def _same_book_manage(page, book_id):
     )
 
 
+def _require_book_manage(page, book_id):
+    if not _same_book_manage(page, book_id):
+        raise EditorNavigationError("草稿箱所在页与当前选中的作品不一致；请核对登录状态和作品链接。")
+
+
 def _editor_route(url):
     """Return (book ID, chapter ID) for both observed and older editor paths."""
     path = urlsplit(url).path
@@ -480,8 +485,7 @@ def _wait_visible(locator, page, timeout_ms=9000):
 
 
 def _open_verified_drafts(page, book_id, config):
-    if not _same_book_manage(page, book_id):
-        raise EditorNavigationError("草稿箱所在页与当前选中的作品不一致；请核对登录状态和作品链接。")
+    _require_book_manage(page, book_id)
     tabs = page.get_by_role("tab", name=_DRAFT_TAB).or_(page.get_by_role("button", name=_DRAFT_TAB)).or_(
         page.get_by_role("link", name=_DRAFT_TAB))
     for selector in config.get("draft_tab_button", []):
@@ -490,12 +494,11 @@ def _open_verified_drafts(page, book_id, config):
     tab = _wait_visible(tabs, page)
     if tab is None:
         raise EditorNavigationError("等待章节管理页加载后仍未找到草稿箱入口；不是草稿箱为空。")
+    _require_book_manage(page, book_id)
     tab.click(timeout=4000)
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        u = urlsplit(page.url)
-        if u.scheme != "https" or not ((u.hostname or "") == "fanqienovel.com" or (u.hostname or "").endswith(".fanqienovel.com")):
-            raise EditorNavigationError("打开草稿箱后跳到了非预期页面。")
+        _require_book_manage(page, book_id)
         controls = tab.evaluate(r"""el => (el.closest('[aria-controls]') || el).getAttribute('aria-controls')""", timeout=1200)
         selected = _is_selected(tab)
         if controls and re.fullmatch(r"[\w:-]+", controls):
@@ -586,10 +589,14 @@ def _verified_draft_rows(scope, config, *, wait=False, require_row_evidence=Fals
     return result
 
 
-def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None):
+def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None, book_id=None):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
+        if book_id is not None:
+            _require_book_manage(page, book_id)
         rows = _verified_draft_rows(scope, config, require_row_evidence=require_evidence)
+        if book_id is not None:
+            _require_book_manage(page, book_id)
         keys = tuple(row["draft_id"] for row, _ in rows)
         if rows and keys != previous:
             return rows
@@ -601,11 +608,11 @@ def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None):
     raise EditorNavigationError("已打开草稿箱，但未读到可核对的草稿行或明确的空箱提示。")
 
 
-def _draft_pages(page, scope, config, require_evidence):
+def _draft_pages(page, scope, config, require_evidence, *, book_id):
     previous = None
     seen = set()
     for _ in range(50):
-        rows = _wait_draft_rows(page, scope, config, require_evidence, previous=previous)
+        rows = _wait_draft_rows(page, scope, config, require_evidence, previous=previous, book_id=book_id)
         keys = tuple(row["draft_id"] for row, _ in rows)
         if keys in seen:
             raise EditorNavigationError("草稿分页返回了重复页面，无法确认列表完整。")
@@ -619,6 +626,7 @@ def _draft_pages(page, scope, config, require_evidence):
                 "(e) => !!e.closest('[disabled],[aria-disabled=true],[class*=-disabled]')"):
             return
         previous = keys
+        _require_book_manage(page, book_id)
         next_page.click(timeout=2500)
     raise EditorNavigationError("草稿页超过核对上限，未将部分结果当成完整列表。")
 
@@ -1143,7 +1151,7 @@ class FanqieAutomator:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
                         page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
                         scope, require_evidence = _open_verified_drafts(page, fq_bid, draft_cfg)
-                        unique = catalog.merge_drafts(row for rows in _draft_pages(page, scope, draft_cfg, require_evidence)
+                        unique = catalog.merge_drafts(row for rows in _draft_pages(page, scope, draft_cfg, require_evidence, book_id=fq_bid)
                                                       for row, _ in rows)
                     finally:
                         ctx.close()
@@ -1201,6 +1209,35 @@ class FanqieAutomator:
                 continue
         return ""
 
+    @staticmethod
+    def _read_book_headings(scopes, configured):
+        # Old installations can keep the broad header/title selector in saved settings.
+        # Book-name selectors take precedence over generic headings in every frame.
+        generic_selector = "[class*='header'] [class*='title']"
+        specific = (".publish-header-book-name", "[class*='book-name']", "[class*='bookName']", "[data-book-name]")
+        section_names = {"章节管理", "草稿箱", "作品管理", "新建章节", "编辑章节", "发布设置"}
+        saw_section_heading = False
+        for group in (dict.fromkeys((*specific, *(sel for sel in configured if sel != generic_selector))),
+                      (generic_selector,) if generic_selector in configured else ()):
+            found = {}
+            for scope in scopes:
+                for selector in group:
+                    try:
+                        for node in scope.locator(selector).all():
+                            if not node.is_visible():
+                                continue
+                            title = (node.get_attribute("data-book-name", timeout=500)
+                                     or node.inner_text(timeout=500) or "").strip()
+                            if re.sub(r"\s+", "", title) in section_names:
+                                saw_section_heading = True
+                            elif title:
+                                found.setdefault(normalize_book_name(title), title)
+                    except Exception:
+                        continue
+            if found:
+                return tuple(found.values()), saw_section_heading
+        return (), saw_section_heading
+
     def _verify_anti_mixup(
         self,
         page: Any,
@@ -1208,26 +1245,34 @@ class FanqieAutomator:
         selectors: Dict[str, Any],
         stage_label: str,
         editor_scope: Any = None,
+        *,
+        verified_list_draft_id: str = "",
     ) -> None:
         anti_cfg = selectors.get("anti_mixup", {})
         book_title_sels = anti_cfg.get("book_title_selectors", [])
         last_sub_sels = anti_cfg.get("last_submitted_selectors", [])
 
-        observed_book = self._try_read_text(page, book_title_sels)
-        if not observed_book and editor_scope is not None and editor_scope is not page:
-            observed_book = self._try_read_text(editor_scope, book_title_sels)
+        scopes = (page, editor_scope) if editor_scope is not None and editor_scope is not page else (page,)
+        books, saw_section = self._read_book_headings(scopes, book_title_sels)
         expected_book = book["book_name"]
 
-        if not observed_book:
+        wrong_book = next((title for title in books if not check_book_name_match(expected_book, title)), None)
+        if wrong_book:
+            raise AntiMixupError(
+                f"【防发串报警｜{stage_label}】页面书名不一致！当前选中书籍为《{expected_book}》，"
+                f"但页面书名处读到「{wrong_book}」，已立即中止任务以防发串！"
+            )
+
+        if books:
+            evidence = f"页面书名「{books[0]}」匹配《{expected_book}》"
+        elif saw_section and verified_list_draft_id.isdigit() and editor_scope is None:
+            _require_book_manage(page, str(book.get("fanqie_book_id") or ""))
+            evidence = (f"页眉是栏目名；已核对《{expected_book}》的草稿箱地址、"
+                        f"草稿编号 {verified_list_draft_id} 和章节信息，打开编辑器后仍核对书名")
+        else:
             raise AntiMixupError(
                 f"【防发串报警｜{stage_label}】未能在页面左上角读取到书名，无法确认当前后台书籍！"
                 f"请检查是否已登录、链接是否正确，或在「选择器配置」中调整 anti_mixup.book_title_selectors。"
-            )
-
-        if not check_book_name_match(expected_book, observed_book):
-            raise AntiMixupError(
-                f"【防发串报警｜{stage_label}】页面书名不一致！当前选中书籍为《{expected_book}》，"
-                f"但页面左上角显示为「{observed_book}」，已立即中止任务以防发串！"
             )
 
         observed_last_text = self._try_read_text(page, last_sub_sels)
@@ -1241,8 +1286,7 @@ class FanqieAutomator:
 
             self.emit_log(
                 "INFO",
-                f"[{stage_label}] 防发串核对通过：页面书名「{observed_book}」匹配《{expected_book}》，"
-                f"页面显示「{observed_last_text}」。",
+                f"[{stage_label}] 防发串核对通过：{evidence}，页面显示「{observed_last_text}」。",
             )
 
             if book.get("strict_last_chapter_check"):
@@ -1255,7 +1299,7 @@ class FanqieAutomator:
         else:
             self.emit_log(
                 "INFO",
-                f"[{stage_label}] 防发串核对通过：页面书名「{observed_book}」匹配《{expected_book}》。",
+                f"[{stage_label}] 防发串核对通过：{evidence}。",
             )
 
     def _fill_input_clean(self, locator: Any, value: str) -> None:
@@ -1804,11 +1848,13 @@ class FanqieAutomator:
         expected = catalog.draft_title_parts(draft["title"])
         page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=page_timeout)
         scope, require_evidence = _open_verified_drafts(page, book_id, draft_cfg)
-        self._verify_anti_mixup(page, book, selectors, stage_label="打开草稿前")
         match = None
-        for rows in _draft_pages(page, scope, draft_cfg, require_evidence):
+        draft_id = str(draft["draft_id"])
+        expected_num = expected[0] if expected[0] is not None else catalog.nonnegative_int(draft.get("chapter_num"))
+        for rows in _draft_pages(page, scope, draft_cfg, require_evidence, book_id=book_id):
             matches = [(row, edit) for row, edit in rows if row["draft_id"] == draft["draft_id"]
-                       and catalog.draft_title_parts(row["title"]) == expected]
+                       and catalog.draft_title_parts(row["title"]) == expected
+                       and (expected_num is None or row["chapter_num"] == expected_num)]
             if len(matches) > 1:
                 raise EditorNavigationError("有多篇草稿匹配同一标题，已停止，未提交。")
             if matches:
@@ -1816,22 +1862,33 @@ class FanqieAutomator:
                 break
         if match is None:
             raise EditorNavigationError("当前草稿箱未能核对到该草稿；请重新拉取。本章未提交。")
+        edit = match[1]
+        href = edit.get_attribute("href", timeout=1000) or ""
+        linked_book, linked_draft = _editor_route(href)
+        if linked_book and linked_book != book_id:
+            raise AntiMixupError("编辑链接中的作品编号与所选作品不一致，已停止。")
+        query = parse_qs(urlsplit(href).query)
+        linked_ids = [linked_draft] if linked_draft else []
+        linked_ids.extend(value for key in ("draft_id", "chapter_id", "item_id") for value in query.get(key, []))
+        if draft_id.isdigit() and any(value != draft_id for value in linked_ids):
+            raise AntiMixupError("编辑链接中的草稿编号与所选草稿不一致，已停止。")
+        self._verify_anti_mixup(page, book, selectors, stage_label="打开草稿前", verified_list_draft_id=draft_id)
         self._check_control()
+        _require_book_manage(page, book_id)
         existing_pages = set(page.context.pages)
-        match[1].click(timeout=4000)
+        edit.click(timeout=4000)
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             self._check_control()
             for candidate in [p for p in page.context.pages if p not in existing_pages] + [page]:
                 if candidate.is_closed():
                     continue
-                form = self._editor_form_scope(candidate, editor_cfg, book_id, str(draft["draft_id"]))
+                form = self._editor_form_scope(candidate, editor_cfg, book_id, draft_id)
                 if form is None:
                     continue
                 editor, (number, field, _) = form
                 actual = _read_editor_value(field).strip()
                 actual_parts = catalog.draft_title_parts(actual)
-                expected_num = expected[0] if expected[0] is not None else catalog.nonnegative_int(draft.get("chapter_num"))
                 if number is not None:
                     actual_num = catalog.nonnegative_int(_read_editor_value(number))
                     # An independent title may itself start with “第…章”.

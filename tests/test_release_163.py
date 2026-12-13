@@ -89,7 +89,8 @@ class TestRelease163(unittest.TestCase):
           <button onclick="window.sent=true">确认发布</button></dialog>"""
         self.page.goto(URL)
         panel, evidence = _open_verified_drafts(self.page, BOOK["fanqie_book_id"], CONFIG["draft_box"])
-        drafts = catalog.merge_drafts(row for rows in _draft_pages(self.page, panel, CONFIG["draft_box"], evidence) for row,_ in rows)
+        drafts = catalog.merge_drafts(row for rows in _draft_pages(
+            self.page, panel, CONFIG["draft_box"], evidence, book_id=BOOK["fanqie_book_id"]) for row,_ in rows)
         self.assertEqual([(d["draft_id"],d["title"]) for d in drafts], [("754322","1"),("754323","1")])
         draft = {**drafts[0], "publish_date":"2099-12-14", "publish_time":"00:01"}
         self.assertEqual(FanqieAutomator()._process_existing_draft(self.page, BOOK, draft, True, "", CONFIG), "dry_run")
@@ -117,7 +118,7 @@ class TestRelease163(unittest.TestCase):
         self.page.goto(URL, wait_until="domcontentloaded")
         panel, evidence = _open_verified_drafts(self.page, BOOK["fanqie_book_id"], CONFIG["draft_box"])
         self.assertFalse(evidence)
-        pages = list(_draft_pages(self.page, panel, CONFIG["draft_box"], evidence))
+        pages = list(_draft_pages(self.page, panel, CONFIG["draft_box"], evidence, book_id=BOOK["fanqie_book_id"]))
         self.assertEqual([[d["title"] for d,_ in rows] for rows in pages],[["没有章号的存稿标题"],["续写标题"]])
         self.assertIsNone(pages[0][0][0]["chapter_num"])
         preview = scheduler.generate_schedule_preview([pages[0][0][0]], "2099-12-14", 1, "00:01")
@@ -138,7 +139,8 @@ class TestRelease163(unittest.TestCase):
         self.html = DRAFT_TAB + "<section role=tabpanel id=mine hidden>草稿箱为空</section>"
         self.page.goto(URL)
         scope,evidence = _open_verified_drafts(self.page, BOOK["fanqie_book_id"], CONFIG["draft_box"])
-        self.assertEqual(list(_draft_pages(self.page,scope,CONFIG["draft_box"],evidence)),[[]])
+        self.assertEqual(list(_draft_pages(self.page, scope, CONFIG["draft_box"], evidence,
+                                           book_id=BOOK["fanqie_book_id"])), [[]])
 
     def publish(self, behavior="", *, old=False, switch="aria-checked='false'", mode="scheduled", stop=False, dry=False):
         html = """<meta charset=utf-8><script>window.clicks=0</script>
