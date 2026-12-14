@@ -15,3 +15,7 @@ data/*
 data/progress/*
 !data/progress/.gitkeep
 config/selectors.local.json
+config/.selectors_bundled.sha256
+config/selectors.backup-*.json
+/desktop.lock
+/installing.lock

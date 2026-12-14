@@ -40,7 +40,7 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-echo [2/3] 正在安装 Python 依赖包（fastapi / uvicorn / playwright）...
+echo [2/3] 正在安装 Python 依赖包（fastapi / uvicorn / playwright / PySide6）...
 call ".venv\Scripts\activate.bat"
 python -m pip install --upgrade pip
 pip install -r requirements.txt
@@ -50,8 +50,13 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-echo [3/3] 正在安装 Playwright Chromium 内核（本机已有 Chrome/Edge 也将优先复用）...
-playwright install chromium
+echo [3/3] 正在安装 Playwright Firefox 内核（本工具使用内置 Firefox）...
+python -m playwright install firefox
+if %errorlevel% neq 0 (
+    echo [错误] Firefox 内核安装失败，请检查网络连接后重试。
+    pause
+    exit /b 1
+)
 
 echo.
 echo ========================================================

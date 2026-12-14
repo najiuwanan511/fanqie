@@ -1419,6 +1419,34 @@ class FanqieAutomator:
             time.sleep(0.1)
         raise EditorNavigationError("未能核对「定时发布」开关设置结果；本章未提交。")
 
+    def _close_picker_panels(self, page, scope, field, panel) -> bool:
+        """Close open arco picker popups by clicking the publish dialog title (a neutral area).
+
+        Fanqie's date picker has no confirm button (only a "今天" footer), so its popup stays
+        open after typing a date; arco closes popups on an outside click, not on blur.
+        """
+        if not panel.count():
+            return True
+        title = field.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' arco-modal ')][1]") \
+            .locator(".arco-modal-title")
+        for _ in range(2):
+            self._check_control()
+            try:
+                # Never click arbitrary coordinates outside the dialog.
+                if title.count() != 1 or not title.evaluate(
+                    "el => !el.closest('button, [role=button], a, label')", timeout=800
+                ):
+                    return not panel.count()
+                title.click(timeout=1200)
+            except Exception:
+                pass
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if not panel.count():
+                    return True
+                page.wait_for_timeout(100)
+        return not panel.count()
+
     def _fill_schedule_field(self, page, scope, field, value):
         """Commit a picker selection through its own footer, never the publish footer."""
         is_picker = field.evaluate("el => !!el.closest('.arco-picker')", timeout=1200)
@@ -1426,8 +1454,9 @@ class FanqieAutomator:
         if is_picker and panel.count():
             try:
                 panel.first.wait_for(state="hidden", timeout=800)
-            except Exception as exc:
-                raise EditorNavigationError("填写排期前已有其他选择面板打开；本章未提交。") from exc
+            except Exception:
+                if not self._close_picker_panels(page, scope, field, panel):
+                    raise EditorNavigationError("填写排期前已有其他选择面板打开且无法关闭；本章未提交。")
         self._fill_input_clean(field, value)
         if is_picker:
             page.wait_for_timeout(200)
@@ -1441,6 +1470,13 @@ class FanqieAutomator:
                     raise EditorNavigationError("无法唯一确认日期或时间选择器按钮；本章未提交。")
                 self._check_control()
                 ok.click(timeout=1600)
+            elif panel.count() and not field.evaluate("el => !!el.form", timeout=800):
+                # A form-associated input could trigger implicit publication on Enter.
+                self._check_control()
+                field.press("Enter", timeout=1200)
+                page.wait_for_timeout(200)
+            if not self._close_picker_panels(page, scope, field, panel):
+                raise EditorNavigationError("日期或时间面板填写后无法关闭；本章未提交。")
         field.blur(timeout=1500)
 
     @staticmethod
@@ -2066,6 +2102,59 @@ class FanqieAutomator:
             allow_full_check=allow_full_check,
         )
 
+    _STILL_IN_DRAFTS = "刷新后该章仍在草稿箱，未确认定时成功。"
+
+    def _verify_scheduled_in_chapter_list(self, context, book, draft) -> str:
+        """Read-only: find exactly one chapter-manage row with this title, 「待发布」 and the planned time."""
+        when = (draft.get("scheduled_at") or
+                f"{draft.get('publish_date', '')} {draft.get('publish_time', '')}").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", when):
+            return ""
+        title = re.sub(r"\s+", " ", str(draft.get("title", ""))).strip()
+        if not title or self._stop_requested or not self._pause_event.is_set():
+            return ""
+        if when != f"{draft.get('publish_date', '')} {draft.get('publish_time', '')}":
+            return ""
+        probe = None
+        try:
+            probe = context.new_page()
+            probe.set_default_timeout(4000)
+            book_id = str(book["fanqie_book_id"])
+            probe.goto(f"https://fanqienovel.com/main/writer/chapter-manage/{book_id}",
+                       wait_until="domcontentloaded", timeout=15000)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                if self._stop_requested or not self._pause_event.is_set():
+                    return ""
+                if not _same_book_manage(probe, book_id, book["book_name"]):
+                    return ""
+                rows = probe.evaluate(r"""() => [...document.querySelectorAll('tr')]
+                    .filter(tr => tr.getClientRects().length)
+                    .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').replace(/\s+/g, ' ').trim()))
+                    .filter(cells => cells.length >= 3)""")
+                if rows:
+                    names, _ = self._read_book_headings([probe], ())
+                    if not names:
+                        names = probe.inner_text("body", timeout=2000).splitlines()
+                    if not any(check_book_name_match(book["book_name"], n) for n in names):
+                        return ""
+                    if not _same_book_manage(probe, book_id, book["book_name"]):
+                        return ""
+                    hits = [c for c in rows if title in c and "待发布" in c
+                            and any(cell in (when, when + ":00") for cell in c)]
+                    same_title = [c for c in rows if title in c]
+                    return when if len(hits) == 1 and len(same_title) == 1 else ""
+                probe.wait_for_timeout(300)
+            return ""
+        except Exception:
+            return ""
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
     def _read_back_draft(self, context, book, draft, draft_cfg):
         """One fresh list view only. Missing rows never establish success."""
         probe = None
@@ -2080,8 +2169,8 @@ class FanqieAutomator:
             rows = _wait_draft_rows(probe, panel, draft_cfg, require_evidence, book_id=book_id, book_name=name)
             matches = [r for r, _ in rows if r["draft_id"] == draft["draft_id"]
                        and catalog.draft_title_parts(r["title"]) == catalog.draft_title_parts(draft["title"])]
-            if len(matches) == 1:
-                return "刷新后该章仍在草稿箱，未确认定时成功。"
+            if matches:
+                return self._STILL_IN_DRAFTS
             return "草稿箱首屏未唯一匹配原稿；不据此判断发布成功。"
         except Exception:
             return "草稿列表复核未完成，需到官网查看章节管理。"
@@ -2175,6 +2264,11 @@ class FanqieAutomator:
                         raise
                     self.emit_log("INFO", "未取得明确回执，只读复核草稿箱，不重新打开编辑器或提交。")
                     detail = self._read_back_draft(page.context, book, draft, draft_cfg)
+                    if detail != self._STILL_IN_DRAFTS:
+                        when = self._verify_scheduled_in_chapter_list(page.context, book, draft)
+                        if when:
+                            self.emit_log("SUCCESS", f"《{draft.get('title', '')}》章节管理已显示「待发布 {when}」，定时成功。")
+                            return "success"
                     raise SubmissionUncertainError(f"{exc} {detail}") from exc
             page.wait_for_timeout(180)
         raise EditorNavigationError("点击「编辑」后未核对到对应草稿的章号、标题或正文区；本章未提交。")

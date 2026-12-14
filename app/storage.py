@@ -52,6 +52,40 @@ def ensure_dirs() -> None:
 
     if not SELECTORS_FILE.exists() and BUNDLED_SELECTORS_FILE.exists():
         shutil.copy2(BUNDLED_SELECTORS_FILE, SELECTORS_FILE)
+    _refresh_stale_selectors()
+
+
+SELECTORS_MARKER = CONFIG_DIR / ".selectors_bundled.sha256"
+
+
+def _file_sha(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _refresh_stale_selectors() -> None:
+    """Upgrade selectors.json when a new version ships new defaults.
+
+    Unmodified copies of an older default are replaced silently. Files without a marker
+    (installs before this fix) or with user edits are backed up first, then replaced, so
+    old page locators can no longer survive an upgrade unnoticed.
+    """
+    try:
+        if not (SELECTORS_FILE.exists() and BUNDLED_SELECTORS_FILE.exists()):
+            return
+        bundled = _file_sha(BUNDLED_SELECTORS_FILE)
+        current = _file_sha(SELECTORS_FILE)
+        recorded = SELECTORS_MARKER.read_text(encoding="utf-8").strip() if SELECTORS_MARKER.exists() else ""
+        if recorded == bundled:
+            return  # Already on this version's defaults (possibly with user edits since).
+        if current != bundled:
+            if current != recorded:
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                shutil.copy2(SELECTORS_FILE, SELECTORS_FILE.with_name(f"selectors.backup-{stamp}.json"))
+            shutil.copy2(BUNDLED_SELECTORS_FILE, SELECTORS_FILE)
+        SELECTORS_MARKER.write_text(bundled, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _read_json(path: Path, default: Any) -> Any:

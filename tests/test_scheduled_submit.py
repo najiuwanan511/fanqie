@@ -140,3 +140,73 @@ class ScheduledSubmit(unittest.TestCase):
         detail = self.bot._read_back_draft(self.page.context, BOOK, dict(CHAPTER, draft_id="123456"), {})
         self.assertIn("不据此判断发布成功", detail)
         self.assertEqual(len(self.page.context.pages), 1)
+
+    def test_no_footer_date_accepts_enter_and_closes_on_title_only(self):
+        self.setup_form(changes=[
+            ("<dialog id=settings", "<dialog class=arco-modal id=settings"),
+            ("<h1>", "<h1 class=arco-modal-title onclick='popup.hidden=true'>"),
+            ("<input type=date>", """<div class=arco-picker>
+            <input placeholder=请选择日期 onfocus="popup.hidden=false"
+              onkeydown="if(event.key==='Enter')window.chosen=this.value"></div>
+            <div class=arco-picker-container id=popup hidden>今天</div>""")])
+        self.assertEqual(self.submit(dry=True), "dry_run")
+        self.assertEqual(self.page.evaluate("window.chosen"), CHAPTER["publish_date"])
+        self.assertTrue(self.page.evaluate("popup.hidden"))
+        self.assertEqual(self.counts(), [0, 0])
+
+    def test_date_in_form_does_not_trigger_implicit_submit(self):
+        self.page.set_content("""<div class=arco-modal>
+            <h1 class=arco-modal-title onclick="popup.hidden=true">发布设置</h1>
+            <form onsubmit="window.sent=true;return false">
+            <div class=arco-picker><input onfocus="popup.hidden=false"></div>
+            <div class=arco-picker-container id=popup hidden>今天</div>
+            <button>确认发布</button></form></div>""")
+        self.bot._fill_schedule_field(self.page, self.page, self.page.locator("input"), "2099-12-14")
+        self.assertFalse(self.page.evaluate("!!window.sent"))
+        self.assertTrue(self.page.evaluate("popup.hidden"))
+
+    def test_schedule_requires_same_book_unique_title_status_and_time(self):
+        from test_release_163 import URL
+        ctx = self.page.context
+        ctx.set_offline(False)
+        row = "<tr><td>第175章 测试草稿</td><td>待发布</td><td>2099-12-14 00:01</td></tr>"
+        draft = dict(CHAPTER, title="第175章 测试草稿")
+        def respond(route):
+            html = f"<div class=book-name>{name}</div><table>{rows}</table>"
+            if wrong_id:
+                html += "<script>history.replaceState(null,'','" + URL + "7')</script>"
+            route.fulfill(content_type="text/html; charset=utf-8", body=html)
+        ctx.route("**/*", respond)
+        for name, rows, wrong_id, expected in (
+            ("本地测试", row, False, "2099-12-14 00:01"),
+            ("本地测试", row, True, ""),
+            ("本地测试续集", row, False, ""),
+            ("本地测试", row * 2, False, ""),
+            ("本地测试", row.replace("待发布", "待审核"), False, ""),
+            ("本地测试", row.replace("00:01", "00:010"), False, ""),
+        ):
+            with self.subTest(name=name, rows=rows, wrong_id=wrong_id):
+                self.assertEqual(self.bot._verify_scheduled_in_chapter_list(ctx, BOOK, draft), expected)
+                self.assertEqual(len(ctx.pages), 1)
+
+
+class SelectorUpgrade(unittest.TestCase):
+    def test_backup_then_keep_customizations_on_next_start(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+        from app import storage
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            current, default, marker = root/"selectors.json", root/"bundled.json", root/"marker"
+            current.write_bytes(b"custom")
+            default.write_bytes(b"default")
+            with patch.multiple(storage, SELECTORS_FILE=current, BUNDLED_SELECTORS_FILE=default,
+                                SELECTORS_MARKER=marker):
+                storage._refresh_stale_selectors()
+                self.assertEqual(current.read_bytes(), b"default")
+                self.assertEqual(marker.read_text(), storage._file_sha(default))
+                current.write_bytes(b"new edits")
+                storage._refresh_stale_selectors()
+                self.assertEqual(current.read_bytes(), b"new edits")
+                self.assertEqual([p.read_bytes() for p in root.glob("selectors.backup-*.json")], [b"custom"])
