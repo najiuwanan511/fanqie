@@ -1675,9 +1675,10 @@ class FanqieAutomator:
         return result
 
     def _wait_publish_settings(self, page, editor_scope, *, el_timeout,
-                               modal_timeout, check_timeout, allow_full_check):
+                               modal_timeout, check_timeout, allow_full_check, allow_typo_continue=False):
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+        entered = typo_clicked = False
         inspect_entry = True
         requested = False
         titles = []
@@ -1705,7 +1706,8 @@ class FanqieAutomator:
                         raise
                     except Exception as exc:
                         raise EditorNavigationError("已进入核对过的编辑页，但没有可靠的「下一步／发布设置」入口；本章未提交。") from exc
-                    self.emit_log("INFO", "已点击「下一步」，等待官网内容检测或发布设置…")
+                    entered = True
+                    self.emit_log("INFO", "已点击「下一步」，等待官网提示、内容检测或发布设置…")
                     deadline = time.monotonic() + modal_timeout / 1000
                     continue
 
@@ -1716,6 +1718,45 @@ class FanqieAutomator:
                 if title in self._PUBLISH_SETTINGS_TITLES:
                     self._check_control()
                     return dialog, dialog_id
+                if title == "发布提示" and entered and not requested and not typo_clicked:
+                    # Only the exact pre-check spelling notice observed after our own Next.
+                    # Never approve a generic submit, post-check risk notice or second prompt.
+                    try:
+                        button = dialog.get_by_role("button", name="提交", exact=True)
+                        if button.count() != 1 or not button.is_visible():
+                            page.wait_for_timeout(120)
+                            continue
+                        target = button.element_handle(timeout=400)
+                        matches = target.evaluate(r"""(el, id) => {
+                            const box = el.closest('.arco-modal.auto-editor-error-modal.publish-modal-confirm');
+                            if (!box || box.getAttribute('data-fp-publish-dialog') !== id ||
+                                el.tagName !== 'BUTTON' || el.disabled || (el.form && el.type === 'submit') ||
+                                el.closest('[aria-disabled=true],[inert]')) return false;
+                            const text = box.innerText.replace(/\s+/g, '');
+                            return /^发布提示检测到你还有错别字未修改，是否确定提交[？?]取消提交$/.test(text)
+                                && el.innerText.trim() === '提交';
+                        }""", dialog_id)
+                    except Exception:
+                        page.wait_for_timeout(120)
+                        continue
+                    if not matches:
+                        page.wait_for_timeout(120)
+                        continue
+                    if not allow_typo_continue:
+                        raise EditorNavigationError("官网提示有错别字未修改。请先修改原稿，或勾选「错别字提示按原稿继续」；本章未提交。")
+                    fresh = self._snapshot_publish_dialogs(page, editor_scope)
+                    if not fresh or len(fresh) != 1 or fresh[0][2] != dialog_id:
+                        page.wait_for_timeout(120)
+                        continue
+                    self._check_control()
+                    typo_clicked = True
+                    try:
+                        target.click(timeout=min(1800, el_timeout))
+                    except Exception as exc:
+                        raise EditorNavigationError("错别字提示处理结果不明确，已停止，不重复点击。") from exc
+                    self.emit_log("WARN", "官网提示有错别字，已按原稿继续，正文未改动；尚未确认发布。")
+                    deadline = time.monotonic() + modal_timeout / 1000
+                    continue
                 if title == self._CONTENT_CHECK_TITLE and not requested:
                     if not allow_full_check:
                         raise EditorNavigationError("官网要求先选择内容检测方式。请勾选「允许全面检测」后重试；本章未提交。")
@@ -1744,6 +1785,9 @@ class FanqieAutomator:
         self._check_control()
         title_info = "、".join(title[:80] or "未命名弹窗" for title in titles[:5])
         detail = f"当前可见弹窗：{title_info}。" if title_info else ""
+        if "发布提示" in titles:
+            reason = "已处理一次错别字提示，未重复点击" if typo_clicked else "未匹配已知的错别字提示，未点击提交"
+            raise EditorNavigationError(f"官网仍显示「发布提示」：{reason}。请在官网核对提示内容；本章未提交。")
         if requested:
             raise EditorNavigationError(f"已请求全面检测，等待 {check_timeout / 1000:g} 秒仍未出现唯一的发布设置。{detail}请到官网核对检测结果；本章未提交。")
         raise EditorNavigationError(f"未识别到独立的「发布设置」弹窗。{detail}本章未提交。")
@@ -1828,6 +1872,7 @@ class FanqieAutomator:
         verify_text=None,
         *,
         allow_full_check: bool = False,
+        allow_typo_continue: bool = False,
     ) -> str:
         """在编辑器页面点击「下一步」并完成「发布设置」弹窗（供新章发布与草稿箱定时发布共用）。"""
         timeouts = selectors.get("timeouts_ms", {})
@@ -1841,6 +1886,7 @@ class FanqieAutomator:
         modal_loc, modal_id = self._wait_publish_settings(
             page, editor_scope, el_timeout=el_timeout, modal_timeout=modal_timeout,
             check_timeout=int(timeouts.get("content_check_wait", 45000)), allow_full_check=allow_full_check,
+            allow_typo_continue=allow_typo_continue,
         )
 
         use_ai = bool(book.get("use_ai", False))
@@ -2020,6 +2066,7 @@ class FanqieAutomator:
         selectors: Dict[str, Any],
         *,
         allow_full_check: bool = False,
+        allow_typo_continue: bool = False,
     ) -> str:
         timeouts = selectors.get("timeouts_ms", {})
         el_timeout = int(timeouts.get("element_wait", 10000))
@@ -2100,21 +2147,22 @@ class FanqieAutomator:
             editor_scope=editor_scope,
             verify_text=lambda: self._verify_written_chapter(page, current_fields, ch_num_str, title, body),
             allow_full_check=allow_full_check,
+            allow_typo_continue=allow_typo_continue,
         )
 
     _STILL_IN_DRAFTS = "刷新后该章仍在草稿箱，未确认定时成功。"
 
-    def _verify_scheduled_in_chapter_list(self, context, book, draft) -> str:
-        """Read-only: find exactly one chapter-manage row with this title, 「待发布」 and the planned time."""
+    def _verify_scheduled_in_chapter_list(self, context, book, draft) -> tuple[str, str] | None:
+        """Read-only: find exactly one chapter-manage row with this title, 「待发布」 or 「审核中」 and the planned time."""
         when = (draft.get("scheduled_at") or
                 f"{draft.get('publish_date', '')} {draft.get('publish_time', '')}").strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", when):
-            return ""
+            return None
         title = re.sub(r"\s+", " ", str(draft.get("title", ""))).strip()
         if not title or self._stop_requested or not self._pause_event.is_set():
-            return ""
+            return None
         if when != f"{draft.get('publish_date', '')} {draft.get('publish_time', '')}":
-            return ""
+            return None
         probe = None
         try:
             probe = context.new_page()
@@ -2125,9 +2173,9 @@ class FanqieAutomator:
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 if self._stop_requested or not self._pause_event.is_set():
-                    return ""
+                    return None
                 if not _same_book_manage(probe, book_id, book["book_name"]):
-                    return ""
+                    return None
                 rows = probe.evaluate(r"""() => [...document.querySelectorAll('tr')]
                     .filter(tr => tr.getClientRects().length)
                     .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').replace(/\s+/g, ' ').trim()))
@@ -2137,17 +2185,22 @@ class FanqieAutomator:
                     if not names:
                         names = probe.inner_text("body", timeout=2000).splitlines()
                     if not any(check_book_name_match(book["book_name"], n) for n in names):
-                        return ""
+                        return None
                     if not _same_book_manage(probe, book_id, book["book_name"]):
-                        return ""
-                    hits = [c for c in rows if title in c and "待发布" in c
-                            and any(cell in (when, when + ":00") for cell in c)]
+                        return None
                     same_title = [c for c in rows if title in c]
-                    return when if len(hits) == 1 and len(same_title) == 1 else ""
+                    if len(same_title) != 1:
+                        return None
+                    row = same_title[0]
+                    states = [v for v in row if v in ("待发布", "审核中")]
+                    times = [v for v in row if re.match(r"^\d{4}-\d{2}-\d{2} ", v)]
+                    if len(states) != 1 or times not in ([when], [when + ":00"]):
+                        return None
+                    return states[0], when
                 probe.wait_for_timeout(300)
-            return ""
+            return None
         except Exception:
-            return ""
+            return None
         finally:
             if probe is not None:
                 try:
@@ -2191,6 +2244,7 @@ class FanqieAutomator:
         selectors: Dict[str, Any],
         *,
         allow_full_check: bool = False,
+        allow_typo_continue: bool = False,
     ) -> str:
         """打开草稿箱中已有的文章，不改正文，防发串核对后直接进入定时发布弹窗。"""
         draft_cfg = selectors.get("draft_box", {})
@@ -2258,6 +2312,7 @@ class FanqieAutomator:
                         page=candidate, book=book, chapter=draft, mode="scheduled",
                         dry_run=dry_run, teaser_keywords=teaser_keywords, selectors=selectors, editor_scope=editor,
                         allow_full_check=allow_full_check,
+                        allow_typo_continue=allow_typo_continue,
                     )
                 except SubmissionUncertainError as exc:
                     if dry_run or self._stop_requested:
@@ -2265,10 +2320,11 @@ class FanqieAutomator:
                     self.emit_log("INFO", "未取得明确回执，只读复核草稿箱，不重新打开编辑器或提交。")
                     detail = self._read_back_draft(page.context, book, draft, draft_cfg)
                     if detail != self._STILL_IN_DRAFTS:
-                        when = self._verify_scheduled_in_chapter_list(page.context, book, draft)
-                        if when:
-                            self.emit_log("SUCCESS", f"《{draft.get('title', '')}》章节管理已显示「待发布 {when}」，定时成功。")
-                            return "success"
+                        verified = self._verify_scheduled_in_chapter_list(page.context, book, draft)
+                        if verified:
+                            state, when = verified
+                            self.emit_log("SUCCESS", f"《{draft.get('title', '')}》官网显示「{state} {when}」，已提交排期，尚未正式发布。")
+                            return "in_review" if state == "审核中" else "success"
                     raise SubmissionUncertainError(f"{exc} {detail}") from exc
             page.wait_for_timeout(180)
         raise EditorNavigationError("点击「编辑」后未核对到对应草稿的章号、标题或正文区；本章未提交。")
@@ -2285,6 +2341,7 @@ class FanqieAutomator:
         max_delay: int = 15,
         teaser_keywords: str = "",
         allow_full_check: bool = False,
+        allow_typo_continue: bool = False,
     ) -> Dict[str, Any]:
         book = storage.get_book(book_id)
         if not book:
@@ -2358,8 +2415,9 @@ class FanqieAutomator:
                                 teaser_keywords=teaser_keywords,
                                 selectors=selectors,
                                 allow_full_check=allow_full_check,
+                                allow_typo_continue=allow_typo_continue,
                             )
-                            if ch_num is not None and result_status == "success":
+                            if ch_num is not None and result_status in ("success", "in_review"):
                                 storage.record_chapter_result(
                                     book_id=book_id,
                                     chapter_num=ch_num,
@@ -2367,7 +2425,7 @@ class FanqieAutomator:
                                     mode="scheduled",
                                     status=result_status,
                                     scheduled_at=scheduled_at,
-                                    message="草稿试跑通过" if result_status == "dry_run" else "草稿定时发布成功",
+                                    message="排期已提交，审核中" if result_status == "in_review" else "草稿排期已确认",
                                 )
                             with self._lock:
                                 self._status.completed += 1
@@ -2427,7 +2485,7 @@ class FanqieAutomator:
                 self.emit_log(
                     "WARN" if self._status.failed else "SUCCESS",
                     (f"草稿试跑结束：通过 {self._status.succeeded} 篇，未提交；正式发布仍需官网回执。"
-                     if dry_run else f"草稿箱定时发布结束：成功 {self._status.succeeded} 篇，失败 {self._status.failed} 篇。"),
+                     if dry_run else f"草稿箱定时发布结束：已提交 {self._status.succeeded} 篇，失败 {self._status.failed} 篇。"),
                 )
             except TaskStoppedError:
                 with self._lock:
@@ -2460,6 +2518,7 @@ class FanqieAutomator:
         max_delay: int = 15,
         teaser_keywords: str = "",
         allow_full_check: bool = False,
+        allow_typo_continue: bool = False,
     ) -> Dict[str, Any]:
         book = storage.get_book(book_id)
         if not book:
@@ -2538,6 +2597,7 @@ class FanqieAutomator:
                                 teaser_keywords=teaser_keywords,
                                 selectors=selectors,
                                 allow_full_check=allow_full_check,
+                                allow_typo_continue=allow_typo_continue,
                             )
                             if result_status == "success":
                                 storage.record_chapter_result(

@@ -54,7 +54,7 @@
     <!-- 防发串警报条 -->
     <div id="alarm-banner" class="alarm-banner hidden">
       <div class="alarm-content">
-        <strong>防发串警报：</strong>
+        <strong id="alarm-heading">任务提示：</strong>
         <span id="alarm-text"></span>
       </div>
       <button id="btn-close-alarm" class="btn btn-sm btn-light">我知道了</button>
@@ -175,6 +175,10 @@
             <label class="switch-row">
               <div><strong>允许全面检测</strong><span class="hint-text">仅发布模式；试跑也可能消耗官网检测次数</span></div>
               <span class="toggle-switch"><input type="checkbox" id="allow-full-check" /><span class="toggle-slider"></span></span>
+            </label>
+            <label class="switch-row">
+              <div><strong>错别字提示按原稿继续</strong><span class="hint-text">仅处理官网的错别字提示，不修改正文；其他发布提示仍会停止</span></div>
+              <span class="toggle-switch"><input type="checkbox" id="allow-typo-continue" checked /><span class="toggle-slider"></span></span>
             </label>
 
             <div class="form-row" style="margin-top: 12px;">
@@ -351,6 +355,10 @@
             <label class="switch-row">
               <div><strong>允许全面检测</strong><span class="hint-text">按官网流程先检测、再打开发布设置；试跑也可能消耗检测次数</span></div>
               <span class="toggle-switch"><input type="checkbox" id="draft-allow-full-check" checked /><span class="toggle-slider"></span></span>
+            </label>
+            <label class="switch-row">
+              <div><strong>错别字提示按原稿继续</strong><span class="hint-text">仅处理官网的错别字提示，不修改正文；其他发布提示仍会停止</span></div>
+              <span class="toggle-switch"><input type="checkbox" id="draft-allow-typo-continue" checked /><span class="toggle-slider"></span></span>
             </label>
 
             <div class="action-buttons">

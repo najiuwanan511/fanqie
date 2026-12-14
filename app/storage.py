@@ -311,7 +311,7 @@ def record_chapter_result(
         "message": message,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    if status == "success":
+    if status in ("success", "in_review"):
         prev = progress.get("last_submitted_chapter")
         if prev is None or chapter_num >= int(prev):
             progress["last_submitted_chapter"] = chapter_num

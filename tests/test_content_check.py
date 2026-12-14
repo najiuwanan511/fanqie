@@ -201,3 +201,73 @@ class TestContentCheck(unittest.TestCase):
         with self.assertRaisesRegex(EditorNavigationError, "发布设置在核对后发生变化.*未提交"):
             self.run_modal(allow_full_check=True, verify_text=replace_settings)
         self.assertEqual(self.counts(), [1, 0, 0])
+
+    def prepare_spelling(self, body="检测到你还有错别字未修改，是否确定提交？",
+                         action="typo.close();checking.showModal()", extra=""):
+        check = CHECK.replace("FULL_ATTR", "").replace("FULL_ACTION", "checking.close();settings.showModal()")
+        self.page.set_content("""<script>window.full=window.basic=window.submits=window.notices=0</script>
+          <button onclick="typo.showModal()">下一步</button>
+          <dialog id=typo class="arco-modal auto-editor-error-modal publish-modal-confirm global-confirm-modal">
+          <div class=arco-modal-title>发布提示</div><div>BODY</div>
+          <button>取消</button><button onclick="window.notices++;ACTION">提交</button>EXTRA
+          <button aria-label=Close></button></dialog>""".replace("BODY", body).replace(
+              "ACTION", action).replace("EXTRA", extra) + check + SETTINGS)
+
+    def test_spelling_then_full_check_and_settings_dry(self):
+        self.prepare_spelling()
+        self.assertEqual(self.run_modal(allow_typo_continue=True, allow_full_check=True), "dry_run")
+        self.assertEqual(self.page.evaluate("window.notices"), 1)
+        self.assertEqual(self.counts(), [1, 0, 0])
+
+    def test_spelling_then_full_and_single_real_branch_confirmation(self):
+        self.prepare_spelling()
+        self.page.evaluate("""() => {
+          const note = document.createElement('div');
+          note.setAttribute('role','alert');
+          document.body.appendChild(note);
+          settings.lastElementChild.addEventListener('click',()=>note.innerText='定时发布成功');
+        }""")
+        self.cfg["timeouts_ms"]["scheduled_receipt_wait"] = 1500
+        result = FanqieAutomator()._complete_publish_modal(
+            self.page, BOOK, CHAPTER, "scheduled", False, "", self.cfg,
+            allow_typo_continue=True, allow_full_check=True)
+        self.assertEqual(result, "success")
+        self.assertEqual(self.page.evaluate("window.notices"), 1)
+        self.assertEqual(self.counts(), [1, 0, 1])
+
+    def test_spelling_permission_independent_of_full_check(self):
+        self.prepare_spelling()
+        with self.assertRaisesRegex(EditorNavigationError, "错别字提示按原稿继续"):
+            self.run_modal(allow_full_check=True)
+        self.assertEqual(self.page.evaluate("window.notices"), 0)
+        self.assertEqual(self.counts(), [0, 0, 0])
+        self.prepare_spelling()
+        with self.assertRaisesRegex(EditorNavigationError, "允许全面检测"):
+            self.run_modal(allow_typo_continue=True)
+        self.assertEqual(self.page.evaluate("window.notices"), 1)
+        self.assertEqual(self.counts(), [0, 0, 0])
+
+    def test_other_notice_and_duplicate_submit_never_clicked(self):
+        for options in (dict(body="检测到你还有错别字未修改，是否确定提交？另有内容风险。"),
+                        dict(extra='<button onclick="window.notices++">提交</button>')):
+            with self.subTest(options=options):
+                self.prepare_spelling(**options)
+                with self.assertRaisesRegex(EditorNavigationError, "发布提示"):
+                    self.run_modal(allow_typo_continue=True, allow_full_check=True)
+                self.assertEqual(self.page.evaluate("window.notices"), 0)
+                self.assertEqual(self.counts(), [0, 0, 0])
+
+    def test_repeated_spelling_dialog_not_clicked_twice(self):
+        self.prepare_spelling(action="typo.close();typo.showModal()")
+        with self.assertRaisesRegex(EditorNavigationError, "未重复点击"):
+            self.run_modal(allow_typo_continue=True, allow_full_check=True)
+        self.assertEqual(self.page.evaluate("window.notices"), 1)
+        self.assertEqual(self.counts(), [0, 0, 0])
+
+    def test_stale_spelling_dialog_not_clicked(self):
+        self.prepare_spelling()
+        self.page.evaluate("typo.showModal()")
+        with self.assertRaisesRegex(EditorNavigationError, "发布提示"):
+            self.run_modal(allow_typo_continue=True, allow_full_check=True)
+        self.assertEqual(self.page.evaluate("window.notices"), 0)
+        self.assertEqual(self.counts(), [0, 0, 0])

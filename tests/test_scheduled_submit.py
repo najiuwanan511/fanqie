@@ -178,7 +178,9 @@ class ScheduledSubmit(unittest.TestCase):
             route.fulfill(content_type="text/html; charset=utf-8", body=html)
         ctx.route("**/*", respond)
         for name, rows, wrong_id, expected in (
-            ("本地测试", row, False, "2099-12-14 00:01"),
+            ("本地测试", row, False, ("待发布", "2099-12-14 00:01")),
+            ("本地测试", row.replace("待发布", "审核中"), False, ("审核中", "2099-12-14 00:01")),
+            ("本地测试", row.replace("待发布", "审核中").replace("00:01", "00:02"), False, None),
             ("本地测试", row, True, ""),
             ("本地测试续集", row, False, ""),
             ("本地测试", row * 2, False, ""),
@@ -186,7 +188,7 @@ class ScheduledSubmit(unittest.TestCase):
             ("本地测试", row.replace("00:01", "00:010"), False, ""),
         ):
             with self.subTest(name=name, rows=rows, wrong_id=wrong_id):
-                self.assertEqual(self.bot._verify_scheduled_in_chapter_list(ctx, BOOK, draft), expected)
+                self.assertEqual(self.bot._verify_scheduled_in_chapter_list(ctx, BOOK, draft), expected or None)
                 self.assertEqual(len(ctx.pages), 1)
 
 

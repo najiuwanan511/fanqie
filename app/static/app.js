@@ -554,9 +554,11 @@ $("#btn-start-draft-schedule").addEventListener("click", async () => {
 
   const dryRun = $("#draft-dry-run-toggle").checked;
   const allowFullCheck = $("#draft-allow-full-check").checked;
+  const allowTypoContinue = $("#draft-allow-typo-continue").checked;
+  const typoNote = allowTypoContinue ? "\n如官网仅提示错别字未修改，将按原稿继续，不修改正文。" : "";
   const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
   const draftPrompt = dryRun ? "确认试跑首篇草稿？不会点击确认发布。" : `确认正式将这 ${selected.length} 篇草稿设置为定时发布？`;
-  if ((!dryRun || allowFullCheck) && !confirm(draftPrompt + checkNote)) {
+  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(draftPrompt + checkNote + typoNote)) {
     return;
   }
 
@@ -572,6 +574,7 @@ $("#btn-start-draft-schedule").addEventListener("click", async () => {
         max_delay: Number($("#delay-max").value || 15),
         teaser_keywords: $("#draft-teaser").value || "",
         allow_full_check: allowFullCheck,
+        allow_typo_continue: allowTypoContinue,
       }),
     });
     $("#alarm-banner").classList.add("hidden");
@@ -594,7 +597,7 @@ function setParsedChapters(chapters) {
   const records = state.bookProgress.records || {};
   state.chapters.forEach((ch) => {
     const rec = records[String(ch.chapter_num)];
-    if (!rec || rec.status !== "success") {
+    if (!rec || !["success", "in_review"].includes(rec.status)) {
       state.selectedNums.add(ch.chapter_num);
     }
   });
@@ -670,6 +673,8 @@ function renderChapterTable() {
           const modeLabel =
             rec.mode === "draft" ? "已存草稿" : rec.mode === "scheduled" ? "已定时" : "已发布";
           statusBadge = `<span class="badge badge-success" title="${escapeHtml(rec.updated_at || "")}">${modeLabel}</span>`;
+        } else if (rec.status === "in_review") {
+          statusBadge = '<span class="badge badge-warn">已提交 · 审核中</span>';
         } else if (rec.status === "dry_run") {
           statusBadge = `<span class="badge badge-warn">试跑通过</span>`;
         } else if (rec.status === "failed") {
@@ -730,7 +735,7 @@ $("#btn-select-unpublished").addEventListener("click", () => {
   state.selectedNums.clear();
   state.chapters.forEach((c) => {
     const rec = records[String(c.chapter_num)];
-    if (!rec || rec.status !== "success") state.selectedNums.add(c.chapter_num);
+    if (!rec || !["success", "in_review"].includes(rec.status)) state.selectedNums.add(c.chapter_num);
   });
   renderChapterTable();
 });
@@ -897,9 +902,11 @@ $("#btn-start-task").addEventListener("click", async () => {
 
   const dryRun = $("#dry-run-toggle").checked;
   const allowFullCheck = mode !== "draft" && $("#allow-full-check").checked;
+  const allowTypoContinue = mode !== "draft" && $("#allow-typo-continue").checked;
+  const typoNote = allowTypoContinue ? "\n如官网仅提示错别字未修改，将按原稿继续，不修改正文。" : "";
   const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
   const runPrompt = dryRun ? "确认试跑首章？不会点击确认发布。" : `确认正式执行？\n模式：${mode}\n章节数：${selected.length} 章`;
-  if ((!dryRun || allowFullCheck) && !confirm(runPrompt + checkNote)) {
+  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(runPrompt + checkNote + typoNote)) {
     return;
   }
 
@@ -916,6 +923,7 @@ $("#btn-start-task").addEventListener("click", async () => {
         max_delay: Number($("#delay-max").value || 15),
         teaser_keywords: $("#sched-teaser").value || "",
         allow_full_check: allowFullCheck,
+        allow_typo_continue: allowTypoContinue,
       }),
     });
     $("#alarm-banner").classList.add("hidden");
@@ -1012,6 +1020,7 @@ async function pollStatus() {
     $("#btn-stop-task").disabled = !(isRunning || isPaused);
 
     if (["alarm", "uncertain", "error"].includes(st.state) && st.alarm_message) {
+      $("#alarm-heading").textContent = st.state === "alarm" ? "防发串警报：" : st.state === "uncertain" ? "提交待核对：" : "任务提示：";
       $("#alarm-text").textContent = st.alarm_message;
       $("#alarm-banner").classList.remove("hidden");
     }
