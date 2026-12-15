@@ -65,6 +65,51 @@ class TestRelease163(unittest.TestCase):
         self.assertEqual(self.page.locator("[type=search]").input_value(), "")
         self.assertIsNone(self.page.evaluate("window.sent"))
 
+    def test_panel_titles_do_not_block_verified_new_chapter(self):
+        self.html = f"""<button onclick="location.href='{EDIT_PATH}'">新建章节</button>"""
+        tip = '<div class="idea-header"><span class="title">想要更准确的卡文灵感？试试添加更多设定</span></div>'
+        original = '<span class=book-name>本地测试</span>'
+        for header in (tip, tip.replace("卡文灵感", "剧情建议"), tip + original,
+                       tip.replace('class="title"', 'class="book-name"')):
+            with self.subTest(header=header):
+                self.routes["https://fanqienovel.com" + EDIT_PATH] = THREE_FIELDS.replace(original, header) + (
+                    '<button onclick="window.sent=true">存草稿</button>')
+                result = FanqieAutomator()._process_single_chapter(
+                    self.page, BOOK, dict(chapter_num=21, title="测试", content="测试正文"), "draft", True, "", CONFIG)
+                self.assertEqual(result, "dry_run")
+                self.assertEqual(self.page.evaluate("[num.value,heading.value,bodyText.innerText,!!window.sent]"),
+                                 ["21", "测试", "测试正文", False])
+
+    def test_matching_id_does_not_override_conflicting_explicit_name(self):
+        self.html = f"""<button onclick="location.href='{EDIT_PATH}'">新建章节</button>"""
+        self.routes["https://fanqienovel.com" + EDIT_PATH] = THREE_FIELDS + (
+            '<span data-book-name="另一本书">作品</span><button onclick="window.sent=true">存草稿</button>')
+        with self.assertRaisesRegex(AntiMixupError, "页面书名不一致"):
+            FanqieAutomator()._process_single_chapter(
+                self.page, BOOK, dict(chapter_num=21, title="测试", content="测试正文"), "draft", False, "", CONFIG)
+        self.assertEqual(self.page.evaluate("[num.value,heading.value,bodyText.innerText,!!window.sent]"),
+                         ["1", "1", "a", False])
+
+    def test_unverified_editor_with_only_an_unrelated_heading_stops(self):
+        path = "/main/writer/unknown"
+        self.html = f"""<button onclick="location.href='{path}'">新建章节</button>"""
+        self.routes["https://fanqienovel.com" + path] = THREE_FIELDS.replace(
+            '<span class=book-name>本地测试</span>', '<div class=idea-header><span class=title>提示</span></div>')
+        with self.assertRaisesRegex(AntiMixupError, "未能.*读取到书名"):
+            FanqieAutomator()._process_single_chapter(
+                self.page, BOOK, dict(chapter_num=21, title="测试", content="测试正文"), "draft", False, "", CONFIG)
+        self.assertEqual(self.page.locator("#bodyText").inner_text(), "a")
+
+    def test_book_changes_after_fill_stops_before_save(self):
+        self.html = f"""<button onclick="location.href='{EDIT_PATH}'">新建章节</button>"""
+        self.routes["https://fanqienovel.com" + EDIT_PATH] = THREE_FIELDS + """
+            <script>bodyText.onblur=()=>document.querySelector('.book-name').innerText='另一本书'</script>
+            <button onclick="window.sent=true">存草稿</button>"""
+        with self.assertRaisesRegex(AntiMixupError, "提交前.*页面书名不一致"):
+            FanqieAutomator()._process_single_chapter(
+                self.page, BOOK, dict(chapter_num=21, title="测试", content="测试正文"), "draft", False, "", CONFIG)
+        self.assertIsNone(self.page.evaluate("window.sent"))
+
     def test_mismatched_book_on_observed_route_stops_before_filling(self):
         wrong = EDIT_PATH.replace("123456", "654321")
         self.html = f"""<button onclick="location.href='{wrong}'">新建章节</button>"""

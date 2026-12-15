@@ -354,6 +354,13 @@ def _require_book_manage(page, book_id, book_name=""):
         raise EditorNavigationError("草稿箱所在页与当前选中的作品不一致；请核对登录状态和作品链接。")
 
 
+def _editor_site_scope(page, scope):
+    u = urlsplit(scope.url)
+    host = u.hostname or ""
+    return (u.scheme == "https" and (host == "fanqienovel.com" or host.endswith(".fanqienovel.com"))) or (
+        scope is not page and scope.url in ("about:blank", "about:srcdoc"))
+
+
 def _editor_route(url):
     """Return (book ID, chapter ID) for both observed and older editor paths."""
     path = urlsplit(url).path
@@ -1224,7 +1231,7 @@ class FanqieAutomator:
         return ""
 
     @staticmethod
-    def _read_book_headings(scopes, configured):
+    def _read_book_headings(scopes, configured, expected_book):
         # Old installations can keep the broad header/title selector in saved settings.
         # Book-name selectors take precedence over generic headings in every frame.
         generic_selector = "[class*='header'] [class*='title']"
@@ -1242,9 +1249,16 @@ class FanqieAutomator:
                                 continue
                             title = (node.get_attribute("data-book-name", timeout=500)
                                      or node.inner_text(timeout=500) or "").strip()
-                            if re.sub(r"\s+", "", title) in section_names:
+                            compact = re.sub(r"\s+", "", title)
+                            # The writing-assistant panel can be rendered before the book header.
+                            if re.fullmatch(r"想要更准确的卡文灵感[？?]试试添加更多设定[。！!]*", compact):
+                                continue
+                            if compact in section_names:
                                 saw_section_heading = True
                             elif title:
+                                # A generic panel heading may corroborate a name, never contradict it.
+                                if selector == generic_selector and not check_book_name_match(expected_book, title):
+                                    continue
                                 found.setdefault(normalize_book_name(title), title)
                     except Exception:
                         continue
@@ -1261,14 +1275,35 @@ class FanqieAutomator:
         editor_scope: Any = None,
         *,
         verified_list_draft_id: str = "",
+        new_chapter: bool = False,
     ) -> None:
         anti_cfg = selectors.get("anti_mixup", {})
         book_title_sels = anti_cfg.get("book_title_selectors", [])
         last_sub_sels = anti_cfg.get("last_submitted_selectors", [])
 
         scopes = (page, editor_scope) if editor_scope is not None and editor_scope is not page else (page,)
-        books, saw_section = self._read_book_headings(scopes, book_title_sels)
         expected_book = book["book_name"]
+        books, saw_section = self._read_book_headings(scopes, book_title_sels, expected_book)
+        book_id = str(book.get("fanqie_book_id") or "")
+        matched_editor = False
+        if new_chapter and editor_scope is not None and book_id.isascii() and book_id.isdigit():
+            # _open_editor_page already checked the management route. Recheck both
+            # the top page and the active form frame, including after writing.
+            if not books:
+                page.wait_for_timeout(400)
+                self._check_control()
+                books, saw_section = self._read_book_headings(scopes, book_title_sels, expected_book)
+            for scope in scopes:
+                url = scope.url
+                if not _editor_site_scope(page, scope):
+                    raise AntiMixupError("编辑器已离开番茄作家专区，已停止。")
+                actual, _ = _editor_route(url)
+                if actual and actual != book_id:
+                    raise AntiMixupError("编辑器地址中的作品编号与所选作品不一致，已停止。")
+                if urlsplit(url).path.startswith("/main/writer/chapter-manage/") and not _same_book_manage(scope, book_id, expected_book):
+                    raise AntiMixupError("章节管理页与所选作品不一致，已停止。")
+                if actual == book_id:
+                    matched_editor = True
 
         wrong_book = next((title for title in books if not check_book_name_match(expected_book, title)), None)
         if wrong_book:
@@ -1279,6 +1314,8 @@ class FanqieAutomator:
 
         if books:
             evidence = f"页面书名「{books[0]}」匹配《{expected_book}》"
+        elif matched_editor:
+            evidence = f"已核对《{expected_book}》的章节管理页和新建章节编辑器作品编号 {book_id}"
         elif saw_section and verified_list_draft_id.isdigit() and editor_scope is None:
             _require_book_manage(page, str(book.get("fanqie_book_id") or ""), expected_book)
             evidence = (f"页眉是栏目名；已核对《{expected_book}》的草稿箱地址、"
@@ -1983,12 +2020,6 @@ class FanqieAutomator:
     @staticmethod
     def _editor_form_scope(page: Any, editor_cfg: Dict[str, Any], book_id: str,
                            draft_id: str = "", *, require_number: bool = False) -> Any:
-        def site_scope(scope):
-            u = urlsplit(scope.url)
-            host = u.hostname or ""
-            return (u.scheme == "https" and (host == "fanqienovel.com" or host.endswith(".fanqienovel.com"))) or (
-                scope is not page and scope.url in ("about:blank", "about:srcdoc"))
-
         def verify_route(scope):
             actual_book, actual_chapter = _editor_route(scope.url)
             if actual_book and actual_book != book_id:
@@ -1996,11 +2027,11 @@ class FanqieAutomator:
             if draft_id.isdigit() and actual_chapter and actual_chapter != draft_id:
                 raise AntiMixupError("编辑器地址中的草稿编号与所选草稿不一致，已停止。")
 
-        if not site_scope(page):
+        if not _editor_site_scope(page, page):
             return None
         verify_route(page)
         for scope in [page] + [frame for frame in page.frames if frame != page.main_frame]:
-            if not site_scope(scope):
+            if not _editor_site_scope(page, scope):
                 continue
             try:
                 fields = _editor_fields(scope, editor_cfg)
@@ -2076,7 +2107,7 @@ class FanqieAutomator:
         nav_cfg = selectors.get("navigation", {})
 
         page, editor_scope = self._open_editor_page(page, book, selectors)
-        self._verify_anti_mixup(page, book, selectors, stage_label="填写前", editor_scope=editor_scope)
+        self._verify_anti_mixup(page, book, selectors, stage_label="填写前", editor_scope=editor_scope, new_chapter=True)
 
         default_volume = (book.get("default_volume") or "").strip()
         if default_volume:
@@ -2117,7 +2148,7 @@ class FanqieAutomator:
         self.emit_log("INFO", f"已分别填写并核对：第 {ch_num_str} 章《{title}》，正文 {len(body)} 字符。")
 
         self._check_control()
-        self._verify_anti_mixup(page, book, selectors, stage_label="提交前", editor_scope=editor_scope)
+        self._verify_anti_mixup(page, book, selectors, stage_label="提交前", editor_scope=editor_scope, new_chapter=True)
 
         if mode == "draft":
             draft_btn, _ = self._find_first_visible(
@@ -2181,7 +2212,7 @@ class FanqieAutomator:
                     .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').replace(/\s+/g, ' ').trim()))
                     .filter(cells => cells.length >= 3)""")
                 if rows:
-                    names, _ = self._read_book_headings([probe], ())
+                    names, _ = self._read_book_headings([probe], (), book["book_name"])
                     if not names:
                         names = probe.inner_text("body", timeout=2000).splitlines()
                     if not any(check_book_name_match(book["book_name"], n) for n in names):
