@@ -83,7 +83,16 @@ def check_update():
     return installable_release(json.loads(payload))
 
 
-def download_update(release, destination):
+class DownloadCancelled(Exception):
+    pass
+
+
+def download_update(release, destination, *, progress=None, cancel=None):
+    def checkpoint():
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled("已取消下载。")
+
+    checkpoint()
     destination = Path(destination)
     if destination.suffix.casefold() != ".msi":
         raise ValueError("请选择扩展名为 .msi 的文件。")
@@ -95,14 +104,23 @@ def download_update(release, destination):
             temporary = Path(output.name)
             digest = sha256()
             length = 0
-            while chunk := source.read(1024 * 1024):
+            read = getattr(source, "read1", source.read)
+            while True:
+                checkpoint()
+                chunk = read(64 * 1024)
+                checkpoint()
+                if not chunk:
+                    break
                 length += len(chunk)
                 if length > release.size:
                     raise ValueError("安装包大小不符合发行记录。")
                 digest.update(chunk)
                 output.write(chunk)
+                if progress:
+                    progress(length, release.size)
         if length != release.size or digest.hexdigest() != release.digest:
             raise ValueError("安装包大小或 SHA-256 校验失败。")
+        checkpoint()
         temporary.replace(destination)
     finally:
         if temporary is not None:

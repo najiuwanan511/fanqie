@@ -15,7 +15,7 @@ from pathlib import Path
 
 from app.storage import APP_DIR, RESOURCE_DIR, ensure_dirs
 from app import update_install
-from app.updater import check_update, download_update
+from app.updater import DownloadCancelled, check_update, download_update
 from app.version import VERSION
 
 EDIT_MENU_LABELS = ("撤销", "重做", "剪切", "复制", "粘贴", "全选")
@@ -55,6 +55,7 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QMessageBox
 
+    from app.update_progress import DownloadMeter
     from app.automator import automator
     from app.main import app as api, update_gate
 
@@ -125,6 +126,9 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
     view.setPage(page)
     window.setCentralWidget(view)
     window.statusBar().showMessage("正在启动本地服务…")
+    meter = DownloadMeter(window.statusBar())
+    window.statusBar().addPermanentWidget(meter, 1)
+    meter.hide()
     update_menu = window.menuBar().addMenu("软件更新")
     check_action = update_menu.addAction(f"检查更新（当前 {VERSION}）")
     cancel_update = update_menu.addAction("取消等待安装")
@@ -141,13 +145,19 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
 
     update_events = UpdateEvents(window)
 
-    def update_work(phase, call):
+    def update_work(phase, call, size=None):
         check_action.setEnabled(False)
-        window.statusBar().showMessage("正在检查 GitHub 发行版本…" if phase == "check" else "正在下载安装包并核验 SHA-256…")
+        if size is not None:
+            window.statusBar().clearMessage()
+            meter.begin(size)
+        else:
+            window.statusBar().showMessage("正在检查 GitHub 发行版本…")
 
         def task():
             try:
-                value = call()
+                value = call() if size is None else call(progress=meter.record, cancel=meter.cancelled)
+            except DownloadCancelled:
+                update_events.finished.emit("cancelled", None, "")
             except Exception as exc:
                 update_events.finished.emit(phase, None, str(exc))
             else:
@@ -156,6 +166,11 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
 
     def update_finished(phase, result, error):
         nonlocal pending
+        meter.finish()
+        if phase == "cancelled" or (meter.cancelled.is_set() and (phase == "auto" or (phase == "download" and error))):
+            check_action.setEnabled(True)
+            window.statusBar().showMessage("已取消更新，未启动安装。", 8000)
+            return
         if not error and phase == "auto":
             pending = result
             cancel_update.setEnabled(True)
@@ -185,11 +200,11 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
             prompt.exec()
             selected = prompt.clickedButton()
             if install is not None and selected is install:
-                update_work("auto", lambda: (result, update_install.prepare_update(result, updates)))
+                update_work("auto", lambda **kw: (result, update_install.prepare_update(result, updates, **kw)), result.size)
             elif selected is save:
                 path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 安装包 (*.msi)")
                 if path:
-                    update_work("download", lambda: download_update(result, path))
+                    update_work("download", lambda **kw: download_update(result, path, **kw), result.size)
 
     def clear_pending(message=""):
         nonlocal pending, updater_process
@@ -229,7 +244,8 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
                 clear_pending()
                 QMessageBox.warning(window, "软件更新", message)
 
-    update_events.finished.connect(update_finished)
+    from PySide6.QtCore import Qt
+    update_events.finished.connect(update_finished, Qt.ConnectionType.QueuedConnection)
     update_timer.timeout.connect(try_handoff)
     cancel_update.triggered.connect(lambda: clear_pending("已取消等待安装。"))
     check_action.triggered.connect(lambda: update_work("check", check_update))
@@ -301,6 +317,14 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
                 raise RuntimeError(f"Unexpected embedded window title: {title!r}")
             with opener.open(start_url.toString() + "api/health", timeout=3) as response:
                 checks["health"] = json.load(response)
+            meter.begin(1024)
+            meter.record(512, 1024)
+            meter.refresh()
+            checks["download_meter"] = meter.percent.text()
+            meter.stop.click()
+            if checks["download_meter"] != "50.0%" or not meter.cancelled.is_set():
+                raise RuntimeError("更新进度条或取消按钮自检失败")
+            meter.finish()
             checks.update(_check_firefox())
             checks["ok"] = checks["health"] == {"ok": True} and checks["firefox_title"] == "firefox-ok"
             result = 0 if checks["ok"] else 1
@@ -320,6 +344,7 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
     startup_timer.stop()
     quit_timer.stop()
     update_timer.stop()
+    meter.cancelled.set()
     server.should_exit = True
     worker.join(timeout=5)
     address.close()

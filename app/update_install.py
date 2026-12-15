@@ -52,10 +52,17 @@ def helper_path(executable, resources):
     return adjacent if adjacent.is_file() else resources / HELPER_EXE
 
 
-def prepare_update(release: Release, updates: Path):
+def prepare_update(release: Release, updates: Path, *, progress=None, cancel=None):
     updates.mkdir(parents=True, exist_ok=True)
     job = Path(tempfile.mkdtemp(prefix="job-", dir=updates))
-    download_update(release, job / release.filename)
+    try:
+        download_update(release, job / release.filename, progress=progress, cancel=cancel)
+    except Exception:
+        try:
+            job.rmdir()  # Only our empty job; do not touch older updates.
+        except OSError:
+            pass
+        raise
     return job
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -100,6 +100,36 @@ class ClearProgressRequest(BaseModel):
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
     return {"ok": True}
+
+
+class DisplaySettings(BaseModel):
+    model_config = {"extra": "forbid"}
+    accent: Literal["tomato", "jade", "blue"] = "tomato"
+    density: Literal["normal", "compact"] = "normal"
+    start: Literal["workspace", "drafts", "books"] = "workspace"
+    log_size: Literal[12, 14, 16] = 14
+    follow_logs: bool = Field(default=True, strict=True)
+
+
+_display_lock = threading.Lock()
+
+
+@app.get("/api/display-settings")
+def display_settings():
+    with _display_lock:
+        try:
+            saved = storage._read_json(storage.DATA_DIR / "display.json", {})
+            settings = DisplaySettings.model_validate(saved)
+        except (ValueError, OSError):
+            settings = DisplaySettings()
+    return {"settings": settings.model_dump(), "version": VERSION}
+
+
+@app.post("/api/display-settings")
+def save_display_settings(settings: DisplaySettings):
+    with _display_lock:
+        storage._write_json(storage.DATA_DIR / "display.json", settings.model_dump())
+    return {"settings": settings.model_dump()}
 
 
 @app.get("/api/session")

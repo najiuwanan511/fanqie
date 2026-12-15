@@ -155,6 +155,9 @@ $("#btn-book-pick-folder").addEventListener("click", () =>
 function switchTab(tabName) {
   $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+  const dock = $("#console-dock");
+  const parent = $(".tab-panel.active .main-area") || $("main.container");
+  if (dock.parentElement !== parent) parent.appendChild(dock);
   if (tabName === "selectors") {
     loadSelectors();
   }
@@ -1001,7 +1004,7 @@ async function pollStatus() {
         div.textContent = `[${l.time}] [${LOG_LEVELS[l.level] || "系统"}] ${l.message}`;
         consoleEl.appendChild(div);
       });
-      consoleEl.scrollTop = consoleEl.scrollHeight;
+      if (display.follow_logs) consoleEl.scrollTop = consoleEl.scrollHeight;
     }
 
     const pill = $("#task-state-pill");
@@ -1076,7 +1079,70 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+const defaults = {accent:"tomato", density:"normal", start:"workspace", log_size:14, follow_logs:true};
+let display = {...defaults};
+const settings = $("#settings-panel");
+const form = $("#settings-form");
+function applyDisplay(value) {
+  const root = document.documentElement;
+  root.dataset.accent = value.accent;
+  root.dataset.density = value.density;
+  root.style.setProperty("--log-size", value.log_size + "px");
+}
+function showValues(value) {
+  for (const [key, val] of Object.entries(value)) {
+    if (key === "follow_logs") form.elements[key].checked = val;
+    else form.elements[key].value = String(val);
+  }
+  applyDisplay(value);
+}
+function currentValues() {
+  const f = form.elements;
+  return {accent:f.accent.value, start:f.start.value, density:f.density.value,
+    log_size:Number(f.log_size.value), follow_logs:f.follow_logs.checked};
+}
+$("#btn-settings").onclick = () => {
+  $("#settings-error").textContent = "";
+  showValues(display);
+  settings.showModal();
+};
+form.onchange = () => applyDisplay(currentValues());
+$("#settings-reset").onclick = () => showValues(defaults);
+$("#settings-close").onclick = () => settings.close();
+settings.onclose = () => applyDisplay(display);
+$("#settings-selectors").onclick = () => { settings.close(); switchTab("selectors"); };
+$("#back-workspace").onclick = () => switchTab("workspace");
+form.onsubmit = async event => {
+  event.preventDefault();
+  const save = $("#settings-save");
+  if (save.disabled) return;
+  save.disabled = true;
+  try {
+    const result = await apiFetch("/api/display-settings", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(currentValues())
+    });
+    display = result.settings;
+    applyDisplay(display);
+    settings.close();
+    showToast("已保存，启动页面将在下次打开时生效。", "success");
+  } catch (err) {
+    $("#settings-error").textContent = "设置保存失败：" + err.message;
+  } finally { save.disabled = false; }
+};
+async function initDisplay() {
+  try {
+    const data = await apiFetch("/api/display-settings");
+    display = data.settings;
+    $("#build-version").textContent = "桌面版  " + data.version;
+  } catch (_) { showToast("未能读取设置，暂用默认布局。", "error"); }
+  applyDisplay(display);
+  if ($(".tab-btn.active")?.dataset.tab === "workspace") switchTab(display.start);
+  $("#btn-settings").disabled = false;
+}
+
 initDefaultDate();
+switchTab("workspace");
+initDisplay();
 loadBooks();
 apiFetch("/api/session")
   .then((s) => {

@@ -18,22 +18,24 @@
         </svg>
       </div>
       <div>
-        <h1>番茄小说多书自动发布工具</h1>
-        <p class="subtitle">Windows 桌面工作台 · 防发串双校验 · 草稿箱批量定时发布</p>
+        <h1>番茄小说发布台</h1>
+        <p class="subtitle"><span id="build-version">桌面版</span></p>
       </div>
     </div>
 
     <nav class="tabs">
       <button class="tab-btn active" data-tab="workspace">发布工作台</button>
-      <button class="tab-btn" data-tab="drafts">草稿箱 · 导入与定时发布</button>
+      <button class="tab-btn" data-tab="drafts" title="导入 TXT 与定时发布">草稿箱</button>
       <button class="tab-btn" data-tab="books">多书管理</button>
-      <button class="tab-btn" data-tab="selectors">选择器配置</button>
     </nav>
 
     <div class="topbar-actions">
       <span id="login-status-badge" class="login-badge login-off">● 未登录</span>
       <button id="btn-sync-books-top" class="btn btn-light btn-sm">一键获取书籍</button>
       <button id="btn-open-login" class="btn btn-outline btn-sm">打开浏览器登录</button>
+      <button id="btn-settings" class="btn btn-light btn-sm" aria-haspopup="dialog" disabled>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>设置
+      </button>
       <button id="btn-exit-app" class="btn btn-light btn-sm" title="安全退出软件与后台服务">退出</button>
     </div>
   </header>
@@ -46,7 +48,7 @@
         <span class="step-arrow">→</span>
         <span class="step-chip"><span class="step-num">2</span>登录成功后自动关闭窗口并获取你的书籍</span>
         <span class="step-arrow">→</span>
-        <span class="step-chip"><span class="step-num">3</span>导入本地 .txt 或切换到「草稿箱 · 导入与定时发布」</span>
+        <span class="step-chip"><span class="step-num">3</span>导入本地 .txt 或切换到「草稿箱」</span>
       </div>
       <button id="btn-hide-onboarding" class="btn btn-light btn-sm">隐藏提示</button>
     </div>
@@ -63,22 +65,22 @@
     <!-- 顶部 KPI 概览条 -->
     <div class="kpi-strip">
       <div class="kpi-card">
-        <span class="kpi-label">当前连载书籍</span>
+        <span class="kpi-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h6l2 2 2-2h6v14h-6l-2 2-2-2H4zM12 7v14"/></svg>当前连载书籍</span>
         <span id="kpi-book-name" class="kpi-value">未选择书籍</span>
         <span id="kpi-book-sub" class="kpi-sub">点击「一键获取书籍」自动同步</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">本地稿件待发</span>
+        <span class="kpi-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v6h5M9 13h6m-6 4h4"/></svg>本地稿件待发</span>
         <span id="kpi-local-count" class="kpi-value">0 / 0 章</span>
         <span class="kpi-sub">已勾选 / 已解析章节数</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">草稿箱待排期</span>
+        <span class="kpi-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18v14H3zM3 11h5l2 3h4l2-3h5M7 3h10"/></svg>草稿箱待排期</span>
         <span id="kpi-draft-count" class="kpi-value">0 篇</span>
-        <span class="kpi-sub">切至草稿箱导入或拉取</span>
+        <span class="kpi-sub">进入草稿箱可导入 TXT</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">当前执行状态</span>
+        <span class="kpi-label"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>当前执行状态</span>
         <span id="kpi-task-state" class="kpi-value">空闲</span>
         <span id="kpi-task-sub" class="kpi-sub">试跑模式默认开启以保护账号</span>
       </div>
@@ -113,22 +115,22 @@
               <label class="mode-option">
                 <input type="radio" name="publish-mode" value="draft" checked />
                 <div>
-                  <strong>模式一：仅存草稿 <em class="mode-tag">跳过弹窗</em></strong>
+                  <strong>仅存草稿 <em class="mode-tag">不发布</em></strong>
                   <span>填完章号、标题、正文后直接点「存草稿」</span>
                 </div>
               </label>
               <label class="mode-option">
                 <input type="radio" name="publish-mode" value="publish_now" />
                 <div>
-                  <strong>模式二：立即发布 <em class="mode-tag">立刻上线</em></strong>
-                  <span>点「下一步」→ 选 AI → 关定时发布 → 确认发布</span>
+                  <strong>立即发布 <em class="mode-tag">提交审核</em></strong>
+                  <span>按作品的 AI 声明设置提交，不安排定时</span>
                 </div>
               </label>
               <label class="mode-option">
                 <input type="radio" name="publish-mode" value="scheduled" />
                 <div>
-                  <strong>模式三：定时发布 <em class="mode-tag">按表排期</em></strong>
-                  <span>生成排期预览表后自动开启定时发布并填入时间</span>
+                  <strong>定时发布 <em class="mode-tag">按表排期</em></strong>
+                  <span>按排期预览表填写发布日期和时间</span>
                 </div>
               </label>
             </div>
@@ -299,7 +301,7 @@
               <label for="draft-book-select">目标连载小说</label>
               <select id="draft-book-select"></select>
             </div>
-            <button id="btn-txt-import" class="btn btn-outline full-width" style="margin-bottom:8px">＋ 导入 TXT 到草稿箱</button>
+            <button id="btn-txt-import" class="btn btn-primary full-width" style="margin-bottom:8px">＋ 导入 TXT 到草稿箱</button>
             <input type="file" id="draft-txt-files" accept=".txt" multiple hidden />
             <button id="btn-fetch-drafts" class="btn btn-primary full-width">
               一键拉取该书草稿箱文章
@@ -485,6 +487,7 @@
 
     <!-- ==================== Tab 4: 选择器配置 ==================== -->
     <section id="tab-selectors" class="tab-panel">
+      <button class="btn btn-outline btn-sm" id="back-workspace">← 返回工作台</button>
       <div class="card">
         <div class="card-header">
           <h2>番茄作家后台控件选择器配置（config/selectors.json）</h2>
@@ -503,7 +506,7 @@
     <!-- ==================== 全局共享：实时执行进度与日志面板 ==================== -->
     <section id="console-dock" class="card console-dock">
       <div class="card-header">
-        <h2>实时执行进度与运行日志</h2>
+        <h2>任务进度与日志</h2>
         <div class="log-controls">
           <span id="task-state-pill" class="status-pill status-idle">空闲</span>
           <button id="btn-toggle-console" class="btn btn-light btn-sm">收起日志</button>
@@ -522,10 +525,40 @@
       </div>
 
       <div id="log-console" class="log-console">
-        <div class="log-line log-INFO">[系统] 就绪。点击右上角「打开浏览器登录」，登录成功后会自动关闭登录窗口并同步你的番茄书籍。</div>
+        <div class="log-line log-INFO">[系统] 就绪。选择作品并导入稿件，或在「草稿箱」中导入 TXT。</div>
       </div>
     </section>
   </main>
+
+  <dialog id="settings-panel" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <div class="settings-heading"><h2 id="settings-title">工作台设置</h2>
+        <button type="button" class="btn btn-light btn-sm" id="settings-close" aria-label="关闭设置">关闭</button>
+      </div>
+      <fieldset class="palette"><legend>主题色</legend>
+        <label><input type="radio" name="accent" value="tomato"><i></i>番茄红</label>
+        <label><input type="radio" name="accent" value="jade"><i></i>松石绿</label>
+        <label><input type="radio" name="accent" value="blue"><i></i>靛蓝</label>
+      </fieldset>
+      <label class="setting-line">启动页面<select name="start">
+        <option value="workspace">发布工作台</option><option value="drafts">草稿箱</option><option value="books">多书管理</option>
+      </select></label>
+      <label class="setting-line">页面布局<select name="density">
+        <option value="normal">舒适</option><option value="compact">紧凑</option>
+      </select></label>
+      <label class="setting-line">日志字号<select name="log_size">
+        <option value="12">小 · 12 px</option><option value="14">标准 · 14 px</option><option value="16">大 · 16 px</option>
+      </select></label>
+      <label class="setting-line">自动滚动到最新日志<span class="toggle-switch">
+        <input type="checkbox" name="follow_logs"><span class="toggle-slider"></span></span></label>
+      <div class="setting-line"><div>高级设置<small>调整番茄页面控件的识别规则</small></div>
+        <button type="button" class="btn btn-outline btn-sm" id="settings-selectors">选择器配置 →</button>
+      </div>
+      <div id="settings-error" role="alert"></div>
+      <footer><button type="button" id="settings-reset" class="link-btn">恢复默认</button>
+        <button class="btn btn-primary" type="submit" id="settings-save">保存设置</button></footer>
+    </form>
+  </dialog>
 
   <dialog id="txt-import" aria-labelledby="txt-heading">
     <div class="modal-header">

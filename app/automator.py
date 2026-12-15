@@ -463,6 +463,26 @@ def _editor_fields(scope, config):
     return (number, title, body) if independent else None
 
 
+def _body_paragraphs(value: str) -> list[str]:
+    # Compare only. Never change the text passed to the editor. Keep nonempty
+    # paragraph boundaries, punctuation, case, digits and spaces inside a line.
+    text = (value.replace("\r\n", "\n").replace("\r", "\n")
+            .replace("\u2028", "\n").replace("\u2029", "\n")
+            .replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", ""))
+    return [line for raw in text.split("\n") if (line := raw.strip(" \t\u3000"))]
+
+
+def _body_difference(expected, actual):
+    for i, (left, right) in enumerate(zip(expected, actual), 1):
+        if left != right:
+            pos = next((k for k, (a, b) in enumerate(zip(left, right), 1) if a != b),
+                       min(len(left), len(right)) + 1)
+            return f"第 {i} 个非空段第 {pos} 字符起不同"
+    if len(expected) != len(actual):
+        return f"非空段数不同：原稿 {len(expected)} 段，编辑器 {len(actual)} 段"
+    return "正文为空"
+
+
 def _read_editor_value(field):
     return field.evaluate(r"""el => {
         if (typeof el.value === 'string') return el.value;
@@ -1399,29 +1419,32 @@ class FanqieAutomator:
                     editor_loc.press("Enter")
 
     def _verify_written_chapter(self, page, fields, number, title, body, *, settle=False):
-        def normalize(value):
-            return value.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
-
+        expected = _body_paragraphs(body)
         deadline = time.monotonic() + (2.0 if settle else 0.0)
         consecutive = 0
         while True:
             self._check_control()
             number_field, title_field, editor = fields()
-            actual = normalize(_read_editor_value(editor))
+            actual = _read_editor_value(editor)
+            observed = _body_paragraphs(actual)
             mismatches = [label for label, same in (
                 ("章号", _read_editor_value(number_field).strip() == number),
                 ("标题", _read_editor_value(title_field) == title),
-                ("正文", actual == normalize(body)),
+                ("正文", bool(expected) and observed == expected),
             ) if not same]
             if not mismatches:
                 consecutive += 1
                 if consecutive >= (2 if settle else 1):
+                    if settle and body != actual:
+                        self.emit_log("INFO", f"仅排版不同，正文已逐段核对一致（{len(expected)} 个非空段）。")
                     return
             else:
                 consecutive = 0
             if time.monotonic() >= deadline:
                 human = "、".join(mismatches) or "编辑器"
-                info = f"（原稿 {len(body)} 字符，回读 {len(actual)} 字符）" if "正文" in mismatches else ""
+                info = ""
+                if "正文" in mismatches:
+                    info = f"（已忽略空行和段首尾空白，{_body_difference(expected, observed)}；非平台字数统计）"
                 raise EditorNavigationError(f"{human}填写后未能稳定核对{info}，已停止；本章未点击保存或发布。")
             page.wait_for_timeout(120)
 
