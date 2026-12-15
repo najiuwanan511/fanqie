@@ -13,7 +13,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from hashlib import sha256
@@ -347,6 +347,38 @@ def _same_book_manage(page, book_id, book_name=""):
     except UnicodeDecodeError:
         return False
     return bool(book_name and check_book_name_match(book_name, title))
+
+
+def _china_now():
+    return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+
+
+def _published_row(rows, number, title, since, now):
+    """One visible row must carry the number, exact title, status and timestamp."""
+    expected = re.sub(r"\s+", " ", str(title)).strip()
+    if not expected or not str(number).isdigit():
+        return None
+    candidates = []
+    for row in rows:
+        fields = [re.sub(r"\s+", " ", text).strip() for text in row]
+        for cell in fields:
+            match = re.fullmatch(r"第\s*([0-9]+)\s*章\s*(.*)", cell)
+            if match and int(match[1]) == int(number):
+                candidates.append((match[2], fields))
+    if len(candidates) != 1 or candidates[0][0] != expected:
+        return None
+    cells = candidates[0][1]
+    states = [s for s in cells if s in _DRAFT_DENY or s in {"已驳回", "已拒绝", "草稿"}]
+    stamps = [s for s in cells if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?", s)]
+    if states != ["已发布"] or len(stamps) != 1:
+        return None
+    try:
+        stamp = datetime.fromisoformat(stamps[0])
+    except ValueError:
+        return None
+    if stamp > now or (since is not None and stamp < since.replace(second=0, microsecond=0)):
+        return None
+    return stamps[0]
 
 
 def _require_book_manage(page, book_id, book_name=""):
@@ -2035,8 +2067,19 @@ class FanqieAutomator:
             )
             return "dry_run"
 
-        self._submit_and_verify(page, editor_scope, confirm_btn, mode, after_submit_ms,
-                                recheck=verify_schedule if mode == "scheduled" else None)
+        started = _china_now()
+        try:
+            self._submit_and_verify(page, editor_scope, confirm_btn, mode, after_submit_ms,
+                                    recheck=verify_schedule if mode == "scheduled" else None)
+        except SubmissionUncertainError as exc:
+            if mode != "publish_now" or self._stop_requested or not self._pause_event.is_set():
+                raise
+            self.emit_log("INFO", "未取得立即发布回执，正在只读刷新章节管理，不重复提交。")
+            when = self._read_published_chapter(page.context, book, chapter, since=started)
+            if not when:
+                raise SubmissionUncertainError("章节管理尚未唯一确认本次发布。请点击该章「核对」，不要直接重发。") from exc
+            self.emit_log("SUCCESS", f"章节管理已核对：第 {ch_num_str} 章《{chapter['title']}》已发布，时间 {when}。")
+            return "success"
         self.emit_log("SUCCESS", f"《{chapter.get('title', '')}》收到本次平台提交回执。")
         return "success"
 
@@ -2203,6 +2246,93 @@ class FanqieAutomator:
             allow_full_check=allow_full_check,
             allow_typo_continue=allow_typo_continue,
         )
+
+    def _read_published_chapter(self, context, book, chapter, *, since=None):
+        """Use a separate list page. Never reload a form or click an action."""
+        probe = None
+        try:
+            bid, name = str(book.get("fanqie_book_id") or ""), book["book_name"]
+            if not re.fullmatch("[0-9]+", bid) or not name:
+                return None
+            url = f"https://fanqienovel.com/main/writer/chapter-manage/{bid}"
+            probe = context.new_page()
+            for attempt in range(3):
+                if self._stop_requested or not self._pause_event.is_set():
+                    return None
+                if attempt:
+                    if not _same_book_manage(probe, bid, name):
+                        return None
+                    self.emit_log("INFO", f"章节管理尚未确认，正在刷新（{attempt}/2）…")
+                    probe.reload(wait_until="domcontentloaded", timeout=8000)
+                else:
+                    probe.goto(url, wait_until="domcontentloaded", timeout=8000)
+                end = time.monotonic() + 2.5
+                while time.monotonic() < end:
+                    if self._stop_requested or not self._pause_event.is_set() or not _same_book_manage(probe, bid, name):
+                        return None
+                    rows = probe.evaluate(r"""() => {
+                        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === "visible"
+                            && !el.closest('[hidden],[aria-hidden=true],[inert]');
+                        return [...document.querySelectorAll('tr,[role=row]')].filter(visible)
+                          .map(row => [...row.querySelectorAll('td,[role=cell],[role=gridcell]')]
+                            .filter(c => c.closest('tr,[role=row]') === row && visible(c))
+                            .map(c => c.innerText || "")).filter(c => c.length >= 3);
+                    }""")
+                    stamp = _published_row(rows, chapter["chapter_num"], chapter["title"], since, _china_now())
+                    if stamp:
+                        names, _ = self._read_book_headings([probe], (), name)
+                        if (any(not check_book_name_match(name, n) for n in names)
+                                or not _same_book_manage(probe, bid, name)
+                                or self._stop_requested or not self._pause_event.is_set()):
+                            return None
+                        return stamp
+                    probe.wait_for_timeout(250)
+            return None
+        except Exception as exc:
+            self.emit_log("WARN", f"章节管理读取未完成（{type(exc).__name__}），未重发。")
+            return None
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
+    @_serialized_start
+    def reconcile_published(self, book_id, fanqie_book_id, book_name, chapter_num, title):
+        """Manual reconciliation also works for chapters sent by older versions."""
+        if self.update_busy():
+            raise RuntimeError("后台任务进行中，请在结束后核对。")
+        book = storage.get_book(book_id)
+        if not book or (str(book.get("fanqie_book_id")), book.get("book_name")) != (fanqie_book_id, book_name):
+            raise ValueError("作品信息已变更，请重新选择。")
+        from playwright.sync_api import sync_playwright
+        self._stop_requested = False
+        self._pause_event.set()
+        self.emit_log("INFO", f"正在刷新《{book_name}》章节管理，只核对第 {chapter_num} 章，不发布。")
+        with sync_playwright() as p:
+            ctx = self._launch_persistent_context(p, headless=True)
+            try:
+                when = self._read_published_chapter(ctx, book, dict(chapter_num=chapter_num, title=title))
+            finally:
+                ctx.close()
+        if not when:
+            message = "当前章节列表未唯一确认「已发布」，未更改进度。请到官网确认，不要直接重发。"
+            self.emit_log("WARN", message)
+            return {"verified": False, "message": message}
+        if storage.get_book(book_id) != book:
+            raise ValueError("核对时作品信息已变化，未改写进度。")
+        message = f"章节管理已核对：第 {chapter_num} 章《{title}》已发布，时间 {when}。"
+        storage.record_chapter_result(book_id, chapter_num, title, "publish_now", "success", message=message)
+        with self._lock:
+            st = self._status
+            if (st.state == "uncertain" and st.mode == "publish_now" and st.book_id == book_id
+                    and st.current_chapter == chapter_num and st.current_title == title):
+                st.state, st.alarm_message = "stopped", ""
+                st.completed += 1
+                st.succeeded += 1
+        self.emit_log("SUCCESS", message)
+        return {"verified": True, "message": message}
 
     _STILL_IN_DRAFTS = "刷新后该章仍在草稿箱，未确认定时成功。"
 
@@ -2623,6 +2753,18 @@ class FanqieAutomator:
                     or import_target != (str(book.get("fanqie_book_id") or ""), book["book_name"])):
                 raise ValueError("导入目标已变化或不可新建章节，请重新同步作品并选择 TXT。")
             txt_import.validate(chapters)
+        if mode == "publish_now" and not dry_run and chapters:
+            records = storage.get_book_progress(book_id)["records"]
+            seen = set()
+            for ch in chapters:
+                n = int(ch["chapter_num"])
+                if n in seen:
+                    raise ValueError(f"第 {n} 章重复，请只保留一份。")
+                seen.add(n)
+                record = records.get(str(n), {})
+                if (record.get("status") in ("in_review", "uncertain")
+                        or (record.get("status") == "success" and record.get("mode") != "draft")):
+                    raise ValueError(f"第 {n} 章已有发布记录或待核对，请取消勾选，不要重复发布。")
         if not chapters:
             raise ValueError("请至少勾选一个章节")
         if min_delay < 0 or max_delay < min_delay:
@@ -2757,6 +2899,9 @@ class FanqieAutomator:
 
                         except SubmissionUncertainError as exc:
                             self.emit_log("WARN", f"《{ch_title}》待核对：{exc} 已停止后续任务。")
+                            if mode == "publish_now" and not dry_run:
+                                storage.record_chapter_result(book_id, ch_num, ch_title, mode, "uncertain",
+                                                              message=str(exc), advance_last=False)
                             with self._lock:
                                 self._status.state = "uncertain"
                                 self._status.alarm_message = str(exc)

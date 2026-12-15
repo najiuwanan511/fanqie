@@ -603,7 +603,7 @@ function setParsedChapters(chapters) {
   const records = state.bookProgress.records || {};
   state.chapters.forEach((ch) => {
     const rec = records[String(ch.chapter_num)];
-    if (!rec || !["success", "in_review"].includes(rec.status)) {
+    if (!rec || !["success", "in_review", "uncertain"].includes(rec.status)) {
       state.selectedNums.add(ch.chapter_num);
     }
   });
@@ -656,6 +656,42 @@ $("#manuscript-file-input").addEventListener("change", async (e) => {
   }
 });
 
+let checkingChapter = false;
+async function verifyChapter(num) {
+  if (checkingChapter) return;
+  const book = state.books.find(b => b.id === state.activeBookId);
+  const ch = state.chapters.find(c => c.chapter_num === num);
+  if (!book?.fanqie_book_id || !ch) {
+    showToast("请先选定作品和章节。", "error");
+    return;
+  }
+  checkingChapter = true;
+  $("#btn-start-task").disabled = true;
+  $$(".verify-chapter").forEach(b => {
+    b.disabled = true;
+    if (Number(b.dataset.num) === num) b.textContent = "核对中";
+  });
+  try {
+    const result = await apiFetch("/api/chapters/verify-published", {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({book_id:book.id, fanqie_book_id:String(book.fanqie_book_id),
+        book_name:book.book_name, chapter_num:num, title:ch.title})
+    });
+    showToast(result.message, result.verified ? "success" : "info");
+    if (result.verified && book.id === state.activeBookId) {
+      state.selectedNums.delete(num);
+      $("#alarm-banner").classList.add("hidden");
+      await onActiveBookChanged();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    checkingChapter = false;
+    $("#btn-start-task").disabled = ["running", "paused"].includes(prevTaskState);
+    renderChapterTable();
+  }
+}
+
 function renderChapterTable() {
   const tbody = $("#chapter-tbody");
   const records = state.bookProgress.records || {};
@@ -679,6 +715,8 @@ function renderChapterTable() {
           const modeLabel =
             rec.mode === "draft" ? "已存草稿" : rec.mode === "scheduled" ? "已定时" : "已发布";
           statusBadge = `<span class="badge badge-success" title="${escapeHtml(rec.updated_at || "")}">${modeLabel}</span>`;
+        } else if (rec.status === "uncertain") {
+          statusBadge = '<span class="badge badge-warn">待核对</span>';
         } else if (rec.status === "in_review") {
           statusBadge = '<span class="badge badge-warn">已提交 · 审核中</span>';
         } else if (rec.status === "dry_run") {
@@ -698,12 +736,15 @@ function renderChapterTable() {
           <td>${ch.word_count}</td>
           <td>${statusBadge}</td>
           <td>${escapeHtml(schedText)}</td>
-          <td><button class="btn btn-light btn-sm" onclick="previewChapter(${num})">预览</button></td>
+          <td style="white-space:nowrap"><button class="btn btn-light btn-sm" onclick="previewChapter(${num})">预览</button>
+            <button class="btn btn-light btn-sm verify-chapter" data-num="${num}" title="只读刷新官网章节管理，不重新发布"
+              ${checkingChapter ? "disabled" : ""}>核对</button></td>
         </tr>
       `;
     })
     .join("");
 
+  $$(".verify-chapter").forEach(b => b.onclick = () => verifyChapter(Number(b.dataset.num)));
   $$(".chk-chapter").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const n = Number(e.target.dataset.num);
@@ -741,7 +782,7 @@ $("#btn-select-unpublished").addEventListener("click", () => {
   state.selectedNums.clear();
   state.chapters.forEach((c) => {
     const rec = records[String(c.chapter_num)];
-    if (!rec || !["success", "in_review"].includes(rec.status)) state.selectedNums.add(c.chapter_num);
+    if (!rec || !["success", "in_review", "uncertain"].includes(rec.status)) state.selectedNums.add(c.chapter_num);
   });
   renderChapterTable();
 });
@@ -1022,7 +1063,7 @@ async function pollStatus() {
     const isPaused = st.state === "paused";
     $("#btn-txt-import").disabled = txtPending || isRunning || isPaused || draftStatus?.state === "running";
     $("#btn-start-draft-schedule").disabled = isRunning || isPaused;
-    $("#btn-start-task").disabled = isRunning || isPaused;
+    $("#btn-start-task").disabled = checkingChapter || isRunning || isPaused;
     $("#btn-pause-task").disabled = !isRunning;
     $("#btn-resume-task").disabled = !isPaused;
     $("#btn-stop-task").disabled = !(isRunning || isPaused);
@@ -1033,13 +1074,25 @@ async function pollStatus() {
       $("#alarm-banner").classList.remove("hidden");
     }
 
-    if (prevTaskState === "running" && st.state !== "running") {
+    if (["running","paused"].includes(prevTaskState) && !isRunning && !isPaused) {
       await loadBooks();
-    } else if (isRunning && logs.some((l) => l.level === "SUCCESS" || l.level === "ERROR")) {
+    } else if (logs.some(l => l.level === "SUCCESS" || l.level === "ERROR") || st.state === "uncertain" && prevTaskState !== st.state) {
       if (state.activeBookId) {
         state.bookProgress = await apiFetch(`/api/books/${state.activeBookId}/progress`);
         renderChapterTable();
       }
+    }
+    if (st.mode === "publish_now" && st.book_id === state.activeBookId && !st.dry_run &&
+        (st.state !== prevTaskState || logs.some(l => l.level === "SUCCESS"))) {
+      let changed = false;
+      for (const n of state.selectedNums) {
+        const record = state.bookProgress.records?.[String(n)];
+        if (record?.mode === "publish_now" && ["success", "uncertain"].includes(record.status)) {
+          state.selectedNums.delete(n);
+          changed = true;
+        }
+      }
+      if (changed) renderChapterTable();
     }
     prevTaskState = st.state;
   } catch (_) {}

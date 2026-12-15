@@ -374,6 +374,23 @@ def api_open_login(req: OpenLoginRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class VerifyPublishedRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    book_id: str
+    fanqie_book_id: str = Field(pattern=r"^[0-9]+$")
+    book_name: str = Field(min_length=1)
+    chapter_num: int = Field(strict=True, ge=1, le=999999)
+    title: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/chapters/verify-published")
+def verify_published(req: VerifyPublishedRequest):
+    try:
+        return automator.reconcile_published(**req.model_dump())
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/tasks/start")
 def api_start_task(req: RunBatchRequest) -> Dict[str, Any]:
     try:
