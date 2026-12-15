@@ -1547,6 +1547,58 @@ class FanqieAutomator:
                 page.wait_for_timeout(100)
         return not panel.count()
 
+    def _choose_time_columns(self, page, panel, value):
+        """Select only exact enabled clock cells; hour selection can rebuild minutes."""
+        columns = panel.locator(".arco-timepicker-list:visible")
+        count = columns.count()
+        if not count:
+            return False
+        if count not in (2, 3):
+            raise EditorNavigationError("未能区分时间面板的时、分列；本章未提交。")
+        parts = [*value.split(":"), "00"]
+        for index, unit in enumerate(("小时", "分钟", "秒")[:count]):
+            self._check_control()
+            if panel.count() != 1 or columns.count() != count:
+                raise EditorNavigationError("时间面板已变化，未能核对时间；本章未提交。")
+            text = parts[index]
+            cells = columns.nth(index).locator("li.arco-timepicker-cell:visible")
+            if cells.filter(has_text=re.compile(r"^\s*(?:[aApP][mM]|上午|下午)\s*$")).count():
+                raise EditorNavigationError("检测到十二小时制时间面板，未按二十四小时制代选；本章未提交。")
+            option = cells.filter(has_text=re.compile(rf"^\s*(?:{text}|{int(text)})\s*$"))
+            if option.count() != 1:
+                raise EditorNavigationError(f"官网时间面板未提供唯一的{unit}选项 {text}（目标 {value}），"
+                                            "请检查可选时段及分钟间隔；本章未提交。")
+            if option.evaluate("""el => !!el.closest(
+                '.arco-timepicker-cell-disabled,[aria-disabled=true],[disabled],[inert]'
+            )""", timeout=900):
+                raise EditorNavigationError(f"官网已禁用{unit}选项 {text}（目标 {value}），"
+                                            "请按官网可选时间调整排期；本章未提交。")
+            option.click(timeout=1800)
+            page.wait_for_timeout(120)
+        return True
+
+    @staticmethod
+    def _schedule_restriction(modal, field):
+        """Use explicit inline validation or native input constraints, not guessed limits."""
+        problem = field.evaluate("""el => {
+            const v = el.validity;
+            if (v?.rangeUnderflow && el.min) return '时间早于可选下限 ' + el.min;
+            if (v?.rangeOverflow && el.max) return '时间晚于可选上限 ' + el.max;
+            if (v?.stepMismatch) return '时间不符合官网可选间隔';
+            return '';
+        }""", timeout=1000)
+        if problem:
+            return problem
+        messages = modal.locator(
+            ".arco-form-message:visible,.arco-form-item-message:visible,[role=alert]:visible"
+        ).all_inner_texts()
+        for msg in messages:
+            clean = " ".join(msg.split())
+            if (len(clean) <= 140 and re.search("发布|时间|日期|提前|小时|分钟", clean)
+                    and re.search("至少|必须|不能|不可|最早|最晚|请重新|不支持|限制|晚于|早于|不得", clean)):
+                return clean
+        return ""
+
     def _fill_schedule_field(self, page, scope, field, value):
         """Commit a picker selection through its own footer, never the publish footer."""
         is_picker = field.evaluate("el => !!el.closest('.arco-picker')", timeout=1200)
@@ -1557,7 +1609,24 @@ class FanqieAutomator:
             except Exception:
                 if not self._close_picker_panels(page, scope, field, panel):
                     raise EditorNavigationError("填写排期前已有其他选择面板打开且无法关闭；本章未提交。")
-        self._fill_input_clean(field, value)
+        is_time = bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value))
+        selected = False
+        if is_picker and is_time:
+            field.click(timeout=1500)
+            try:
+                panel.first.wait_for(state="visible", timeout=900)
+            except Exception:
+                if not field.is_editable():
+                    raise EditorNavigationError("未打开官网时间选择面板；本章未提交。")
+            if panel.count() > 1:
+                raise EditorNavigationError("时间面板不唯一；本章未提交。")
+            if panel.count():
+                page.wait_for_timeout(180)
+                selected = self._choose_time_columns(page, panel, value)
+        if not selected:
+            if not field.is_editable():
+                raise EditorNavigationError(f"官网排期控件只读，未找到可选项 {value}；本章未提交。")
+            self._fill_input_clean(field, value)
         if is_picker:
             page.wait_for_timeout(200)
             if panel.count() > 1:
@@ -1568,9 +1637,11 @@ class FanqieAutomator:
                     "el => el.tagName === 'BUTTON' && !(el.form && el.type === 'submit')", timeout=800
                 ):
                     raise EditorNavigationError("无法唯一确认日期或时间选择器按钮；本章未提交。")
+                if not ok.is_enabled():
+                    raise EditorNavigationError(f"官网未开放 {value} 的选择器确认按钮，请检查可选时间；本章未提交。")
                 self._check_control()
                 ok.click(timeout=1600)
-            elif panel.count() and not field.evaluate("el => !!el.form", timeout=800):
+            elif panel.count() and not is_time and not field.evaluate("el => !!el.form", timeout=800):
                 # A form-associated input could trigger implicit publication on Enter.
                 self._check_control()
                 field.press("Enter", timeout=1200)
@@ -2015,26 +2086,60 @@ class FanqieAutomator:
             date_input, _ = self._find_first_visible(
                 page, ["input[type=date]"] + modal_cfg.get("schedule_date_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
-            self._fill_schedule_field(page, editor_scope or page, date_input, pub_date)
-
+            if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", pub_time):
+                raise EditorNavigationError("排期时间应为 24 小时制 HH:MM；本章未提交。")
+            # A modal may live in the parent document while the editor is framed.
+            picker_root = date_input.locator("xpath=ancestor::html")
+            self._fill_schedule_field(page, picker_root, date_input, pub_date)
             time_input, _ = self._find_first_visible(
                 page, ["input[type=time]"] + modal_cfg.get("schedule_time_input", []), timeout_ms=modal_timeout, root=modal_loc
             )
-            self._fill_schedule_field(page, editor_scope or page, time_input, pub_time)
             after_submit_ms = int(timeouts.get("scheduled_receipt_wait", 15000))
 
-            def verify_schedule():
+            def verify_schedule(*, allow_time_reset=False):
                 actual_date = date_input.input_value(timeout=1000).strip().replace("/", "-")
                 actual_time = time_input.input_value(timeout=1000).strip()
-                if (self._switch_state(sched_switch) is not True or actual_date != pub_date
-                        or actual_time not in (pub_time, pub_time + ":00")):
+                if self._switch_state(sched_switch) is not True or actual_date != pub_date:
                     raise EditorNavigationError(
-                        f"定时开关或日期时间回读不一致（目标 {pub_date} {pub_time}，"
-                        f"回读 {actual_date} {actual_time}）；本章未提交。"
+                        f"定时开关或日期已变化（目标 {pub_date}，回读 {actual_date}）；本章未提交。"
                     )
+                problem = self._schedule_restriction(modal_loc, time_input)
+                if problem:
+                    raise EditorNavigationError(f"官网排期提示：{problem}（目标 {pub_date} {pub_time}）；本章未提交。")
+                if actual_time not in (pub_time, pub_time + ":00"):
+                    if allow_time_reset:
+                        return actual_time
+                    raise EditorNavigationError(
+                        f"定时时间未保持（目标 {pub_date} {pub_time}，回读 {actual_date} {actual_time or '空'}），"
+                        "请核对官网可选时间；本章未提交。"
+                    )
+                return None
 
-            page.wait_for_timeout(350)
-            verify_schedule()
+            # Retry only the picker, never Next, content checks or the final submit.
+            for attempt in range(2):
+                self._check_control()
+                if attempt:
+                    live = self._snapshot_publish_dialogs(page, editor_scope)
+                    if not live or len(live) != 1 or live[0][2] != modal_id:
+                        raise EditorNavigationError("发布设置已变化，停止重选时间；本章未提交。")
+                    if verify_schedule(allow_time_reset=True) is None:
+                        page.wait_for_timeout(300)
+                        verify_schedule()
+                        break
+                try:
+                    self._fill_schedule_field(page, picker_root, time_input, pub_time)
+                    page.wait_for_timeout(350)
+                    reset = verify_schedule(allow_time_reset=not attempt)
+                    if reset is None:
+                        page.wait_for_timeout(300)
+                        reset = verify_schedule(allow_time_reset=not attempt)
+                    if reset is None:
+                        break
+                    self.emit_log("WARN", f"目标时间 {pub_time}，官网回读 {reset or '空'}，将自动重选一次，不点击发布。")
+                except (EditorNavigationError, TaskStoppedError):
+                    raise
+                except Exception as exc:
+                    raise EditorNavigationError("官网时间面板未能稳定选取或回读；本章未提交。") from exc
             self.emit_log("INFO", f"已回读定时开关、日期和时间：{pub_date} {pub_time}")
 
             if teaser_keywords.strip():
