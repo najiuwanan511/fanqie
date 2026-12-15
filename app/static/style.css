@@ -966,3 +966,24 @@ textarea:focus {
 
 .toast-error { background: var(--danger); }
 .toast-success { background: var(--success); }
+
+/* TXT 导入：独立于定时发布列表，正文按需展开。 */
+#txt-import { margin: auto; width: min(800px,94vw); max-height: 86vh; color: var(--text);
+  border: 0; border-radius: var(--radius-lg); box-shadow: var(--shadow-md); }
+#txt-import[open] { display: flex; flex-direction: column; }
+#txt-import::backdrop { background: rgba(15,23,42,.48); }
+#txt-book { color: var(--primary-hover); font-weight: 600; margin-top: 4px; overflow-wrap: anywhere; }
+.txt-info { padding: 12px 18px; background: var(--primary-soft); color: var(--text-secondary); }
+#txt-list { overflow: auto; padding: 0 18px; min-height: 80px; }
+.txt-item { padding: 14px 0; border-bottom: 1px solid var(--border); }
+.txt-fields { display:grid; grid-template-columns: 20px 96px minmax(120px,1fr) auto; align-items:center; gap:10px; }
+.txt-fields input:not([type=checkbox]) { min-width:0; width:100%; padding:7px 9px; font:inherit; color:inherit;
+  border:1px solid var(--border-strong); border-radius:var(--radius-sm); }
+.txt-fields input[aria-invalid=true] { border-color:var(--danger); background:var(--danger-soft); }
+.txt-item summary { cursor:pointer; color:var(--text-secondary); margin:7px 0 0 30px; overflow-wrap:anywhere; }
+.txt-item pre { max-height: 28vh; padding:14px; margin:8px 0 0; overflow:auto; background:var(--surface-soft);
+  white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.9; }
+.txt-foot { display:flex; align-items:center; gap:16px; border-top:1px solid var(--border); padding:14px 18px; }
+#txt-summary { flex:1; color:var(--text-secondary); }
+#txt-summary.invalid { color:var(--danger); }
+#txt-import input[type=checkbox] { accent-color:var(--primary); }

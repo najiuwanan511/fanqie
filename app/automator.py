@@ -20,7 +20,7 @@ from hashlib import sha256
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import catalog, storage
+from . import catalog, storage, txt_import
 
 
 class AntiMixupError(RuntimeError):
@@ -2507,6 +2507,46 @@ class FanqieAutomator:
 
     # -------------------- 启动本地稿件批量发布 --------------------
 
+    def _import_draft_list(self, ctx, book_id, book, selectors):
+        """Read all verified pages without leaving the active editor or clicking save."""
+        self._check_control()
+        probe = ctx.new_page()
+        try:
+            probe.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
+            bid, name = str(book["fanqie_book_id"]), book["book_name"]
+            cfg = selectors.get("draft_box", {})
+            scope, evidence = _open_verified_drafts(probe, bid, cfg, book_name=name)
+            drafts = []
+            for rows in _draft_pages(probe, scope, cfg, evidence, book_id=bid, book_name=name):
+                self._check_control()
+                drafts.extend(row for row, _ in rows)
+            drafts = sorted(catalog.merge_drafts(drafts), key=lambda d: d.get("chapter_num") or 1000000)
+        finally:
+            probe.close()
+        with self._lock:
+            self._draft_cache[book_id] = drafts
+            self._draft_sync_version += 1
+            self._draft_fetch[book_id] = dict(state="success" if drafts else "empty",
+                count=len(drafts), version=self._draft_sync_version, source="txt",
+                message=f"《{name}》草稿箱已刷新，共 {len(drafts)} 篇。")
+        return drafts
+
+    def _confirm_txt_draft(self, ctx, book_id, book, selectors, chapter, before):
+        # Some editor versions navigate instead of showing a receipt. Read only, never retry a save.
+        for attempt in range(2):
+            try:
+                if attempt:
+                    self._sleep_with_control(1.5)
+                after = self._import_draft_list(ctx, book_id, book, selectors)
+                if txt_import.is_new_draft(chapter, before, after):
+                    self.emit_log("SUCCESS", f"官网草稿箱已核对新增：第 {chapter['chapter_num']} 章《{chapter['title']}》。")
+                    return after
+            except (TaskStoppedError, AntiMixupError):
+                raise
+            except Exception as exc:
+                self.emit_log("WARN", f"保存后读取草稿箱失败：{exc}")
+        raise SubmissionUncertainError("保存后未在草稿箱唯一核对到新增的同章同标题草稿，已停止。请先拉取官网草稿箱，不要重复导入。")
+
     @_serialized_start
     def start_batch(
         self,
@@ -2519,10 +2559,16 @@ class FanqieAutomator:
         teaser_keywords: str = "",
         allow_full_check: bool = False,
         allow_typo_continue: bool = False,
+        import_target: tuple[str, str] | None = None,
     ) -> Dict[str, Any]:
         book = storage.get_book(book_id)
         if not book:
             raise ValueError("未找到指定书籍配置")
+        if import_target is not None:
+            if (mode != "draft" or dry_run or not import_target[0] or book.get("can_create_chapter") is not True
+                    or import_target != (str(book.get("fanqie_book_id") or ""), book["book_name"])):
+                raise ValueError("导入目标已变化或不可新建章节，请重新同步作品并选择 TXT。")
+            txt_import.validate(chapters)
         if not chapters:
             raise ValueError("请至少勾选一个章节")
         if min_delay < 0 or max_delay < min_delay:
@@ -2572,6 +2618,11 @@ class FanqieAutomator:
                     ctx = self._launch_persistent_context(p, headless=True)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
+                    if import_target is not None:
+                        self.emit_log("INFO", "TXT 导入：正在核对官网草稿箱和本地进度，仅保存草稿。")
+                        before = self._import_draft_list(ctx, book_id, book, selectors)
+                        txt_import.check_conflicts(chapters, before, storage.get_book_progress(book_id)["records"])
+
                     for idx, ch in enumerate(chapters):
                         self._check_control()
                         ch_num = int(ch["chapter_num"])
@@ -2588,17 +2639,25 @@ class FanqieAutomator:
                         )
 
                         try:
-                            result_status = self._process_single_chapter(
-                                page=page,
-                                book=book,
-                                chapter=ch,
-                                mode=mode,
-                                dry_run=dry_run,
-                                teaser_keywords=teaser_keywords,
-                                selectors=selectors,
-                                allow_full_check=allow_full_check,
-                                allow_typo_continue=allow_typo_continue,
-                            )
+                            try:
+                                result_status = self._process_single_chapter(
+                                    page=page,
+                                    book=book,
+                                    chapter=ch,
+                                    mode=mode,
+                                    dry_run=dry_run,
+                                    teaser_keywords=teaser_keywords,
+                                    selectors=selectors,
+                                    allow_full_check=allow_full_check,
+                                    allow_typo_continue=allow_typo_continue,
+                                )
+                            except SubmissionUncertainError:
+                                if import_target is None:
+                                    raise
+                                self.emit_log("INFO", "未收到明确保存回执，只读复核官网草稿箱。")
+                            if import_target is not None:
+                                before = self._confirm_txt_draft(ctx, book_id, book, selectors, ch, before)
+                                result_status = "success"
                             if result_status == "success":
                                 storage.record_chapter_result(
                                     book_id=book_id,
@@ -2607,7 +2666,8 @@ class FanqieAutomator:
                                     mode=mode,
                                     status=result_status,
                                     scheduled_at=scheduled_at,
-                                    message="试跑通过" if result_status == "dry_run" else "执行成功",
+                                    message="已在官网草稿箱复核" if import_target else "执行成功",
+                                    advance_last=import_target is None,
                                 )
                             with self._lock:
                                 self._status.completed += 1
@@ -2655,6 +2715,8 @@ class FanqieAutomator:
                             break
 
                         except Exception as ch_exc:
+                            if import_target is not None:
+                                raise RuntimeError(f"第 {ch_num} 章导入中断，请先核对草稿箱：{ch_exc}") from ch_exc
                             err_msg = f"第 {ch_num} 章处理失败：{ch_exc}"
                             self.emit_log("ERROR", err_msg)
                             storage.record_chapter_result(
@@ -2687,6 +2749,9 @@ class FanqieAutomator:
                     if self._status.state not in ("stopped", "alarm", "error", "uncertain"):
                         self._status.state = "completed"
                 if self._status.state == "completed":
+                    if import_target is not None:
+                        self.emit_log("SUCCESS", f"已核对 {self._status.succeeded} 章新草稿，未发布。")
+                        return
                     self.emit_log("WARN" if self._status.failed else "SUCCESS", f"批量任务结束：成功 {self._status.succeeded} 章，失败 {self._status.failed} 章。")
 
             except TaskStoppedError:

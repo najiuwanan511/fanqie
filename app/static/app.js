@@ -37,6 +37,7 @@ async function apiFetch(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (Array.isArray(data.detail)) throw new Error("请检查章号、标题和正文，标题最多 200 字。");
     throw new Error(data.detail || `请求失败 (${res.status})`);
   }
   return data;
@@ -398,7 +399,9 @@ async function loadCachedDrafts(bookId) {
     $("#btn-fetch-drafts").disabled = state.draftFetch[bookId]?.state === "running";
     state.draftScheduleMap = {};
     state.selectedDraftIds.clear();
-    state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
+    if (state.draftFetch[bookId]?.source !== "txt") {
+      state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
+    }
     renderDraftTable();
     updateKpiStrip();
   } catch (_) {}
@@ -1014,6 +1017,8 @@ async function pollStatus() {
 
     const isRunning = st.state === "running";
     const isPaused = st.state === "paused";
+    $("#btn-txt-import").disabled = txtPending || isRunning || isPaused || draftStatus?.state === "running";
+    $("#btn-start-draft-schedule").disabled = isRunning || isPaused;
     $("#btn-start-task").disabled = isRunning || isPaused;
     $("#btn-pause-task").disabled = !isRunning;
     $("#btn-resume-task").disabled = !isPaused;
@@ -1080,3 +1085,135 @@ apiFetch("/api/session")
   })
   .catch(() => {});
 state.pollTimer = setInterval(pollStatus, 1000);
+
+// TXT 预览只保留在当前窗口，不改动发布工作台的稿件、模式或排期。
+const txtModal = $("#txt-import");
+let txtTarget = null, txtRows = [], txtPending = false;
+function txtBookMatches() {
+  const book = state.books.find(b => b.id === state.activeBookId);
+  return txtTarget && canCreateChapter(book) && book.id === txtTarget.book_id &&
+    String(book.fanqie_book_id) === txtTarget.fanqie_book_id && book.book_name === txtTarget.book_name;
+}
+function validateTxtRows() {
+  const rows = txtRows.filter(r => r.checked.checked);
+  const numbers = new Set();
+  let issue = !txtBookMatches() ? "目标作品已变化，请重新选择文件。" : "";
+  for (const r of txtRows) {
+    const n = Number(r.number.value);
+    const badNum = !Number.isInteger(n) || n < 1 || n > 999999;
+    const missing = !r.title.value.trim() || r.title.value.length > 200;
+    const duplicate = numbers.has(n);
+    r.number.setAttribute("aria-invalid", String(r.checked.checked && (badNum || duplicate)));
+    r.title.setAttribute("aria-invalid", String(r.checked.checked && missing));
+    if (!r.checked.checked) continue;
+    numbers.add(n);
+    if (badNum) issue ||= "请填写有效章号（1–999999）。";
+    else if (duplicate) issue ||= "第 " + n + " 章重复，请修改或取消勾选。";
+    else if (missing) issue ||= "第 " + n + " 章标题应为 1–200 字。";
+  }
+  $("#txt-all").checked = rows.length === txtRows.length;
+  $("#txt-all").indeterminate = rows.length > 0 && rows.length < txtRows.length;
+  $("#txt-summary").textContent = issue || ("已选 " + rows.length + " / " + txtRows.length + " 章 · 按章号升序导入");
+  $("#txt-summary").classList.toggle("invalid", !!issue);
+  $("#txt-save").disabled = txtPending || !!issue || !rows.length;
+  return !issue && rows.length ? rows : [];
+}
+function previewTxt(chapters) {
+  $("#txt-book").textContent = "目标作品：《" + txtTarget.book_name + "》";
+  $("#txt-list").replaceChildren();
+  txtRows = chapters.map((ch, i) => {
+    const item = document.createElement("div");
+    item.className = "txt-item";
+    item.innerHTML = '<div class="txt-fields"><input type="checkbox" checked aria-label="选择本章">' +
+      '<input type="number" min="1" max="999999" placeholder="章号" aria-label="章号">' +
+      '<input type="text" maxlength="200" placeholder="请输入章节标题" aria-label="标题"><span></span></div>' +
+      '<details><summary></summary><pre></pre></details>';
+    const [checked, number, title] = item.querySelectorAll("input");
+    checked.setAttribute("aria-label", "选择第 " + (i + 1) + " 项");
+    number.value = ch.chapter_num || "";
+    title.value = ch.title;
+    item.querySelector("span").textContent = ch.word_count + " 字";
+    item.querySelector("summary").textContent = "预览正文 · " + ch.source_name;
+    const details = item.querySelector("details");
+    details.addEventListener("toggle", () => {
+      item.querySelector("pre").textContent = details.open ? ch.content : "";
+    });
+    $("#txt-list").appendChild(item);
+    return { checked, number, title, content: ch.content };
+  });
+  txtModal.showModal();
+  $("#txt-list").scrollTop = 0;
+}
+$("#btn-txt-import").addEventListener("click", () => {
+  const book = state.books.find(b => b.id === state.activeBookId);
+  if (!canCreateChapter(book) || !book.fanqie_book_id) {
+    showToast("请先同步并选择可新建章节的作品。", "error");
+    return;
+  }
+  txtTarget = {book_id: book.id, book_name: book.book_name, fanqie_book_id: String(book.fanqie_book_id)};
+  $("#draft-txt-files").click();
+});
+$("#draft-txt-files").addEventListener("change", async e => {
+  const files = Array.from(e.target.files);
+  e.target.value = "";
+  if (!files.length || txtPending) return;
+  if (files.some(f => !/\.txt$/i.test(f.name)) || files.length > 500 ||
+      files.reduce((size, f) => size + f.size, 0) > 20 * 1024 * 1024) {
+    showToast("请选择 TXT 文件，最多 500 个、合计不超过 20 MB。", "error");
+    return;
+  }
+  txtPending = true;
+  $("#btn-txt-import").disabled = true;
+  try {
+    const data = new FormData();
+    files.forEach(f => data.append("files", f));
+    const result = await apiFetch("/api/drafts/preview-txt", {method:"POST", body:data});
+    if (!txtBookMatches()) throw new Error("目标作品已变化，请重新选择文件。");
+    previewTxt(result.chapters);
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    txtPending = false;
+    $("#btn-txt-import").disabled = false;
+    if (txtModal.open) validateTxtRows();
+  }
+});
+$("#txt-list").addEventListener("input", validateTxtRows);
+$("#txt-all").addEventListener("change", e => {
+  txtRows.forEach(r => { r.checked.checked = e.target.checked; });
+  validateTxtRows();
+});
+$("#txt-close").addEventListener("click", () => txtModal.close());
+txtModal.addEventListener("cancel", e => { if (txtPending) e.preventDefault(); });
+txtModal.addEventListener("close", () => {
+  txtRows = [];
+  txtTarget = null;
+  $("#txt-list").replaceChildren();
+});
+$("#txt-save").addEventListener("click", async () => {
+  if (txtPending) return;
+  const selected = validateTxtRows();
+  if (!selected.length) return;
+  const chapters = selected.map(r => ({
+    chapter_num: Number(r.number.value), title: r.title.value.trim(), content: r.content,
+  }));
+  txtPending = true;
+  $("#txt-save").disabled = $("#txt-close").disabled = true;
+  try {
+    await apiFetch("/api/drafts/import-txt", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...txtTarget, chapters}),
+    });
+    txtModal.close();
+    resetDraftSelection();
+    $("#alarm-banner").classList.add("hidden");
+    showToast("已开始核对并导入草稿，进度见下方日志。不会发布。");
+  } catch (err) {
+    $("#txt-summary").textContent = err.message;
+    $("#txt-summary").classList.add("invalid");
+    $("#txt-save").disabled = false;
+  } finally {
+    txtPending = false;
+    $("#txt-close").disabled = false;
+  }
+});

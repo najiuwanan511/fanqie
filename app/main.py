@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import parser, scheduler, storage
+from . import parser, scheduler, storage, txt_import
 from .automator import automator
 from .maintenance import MaintenanceGate
 
@@ -228,6 +228,53 @@ def api_parse_path(req: ParsePathRequest) -> Dict[str, Any]:
             "chapters": [c.to_dict() for c in chapters],
         }
     except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class TxtChapter(BaseModel):
+    model_config = {"extra": "forbid"}
+    chapter_num: int = Field(strict=True, ge=1, le=999999)
+    title: str = Field(max_length=200)
+    content: str
+
+
+class TxtDraftRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    book_id: str
+    book_name: str
+    fanqie_book_id: str
+    chapters: List[TxtChapter] = Field(min_length=1, max_length=txt_import.MAX_CHAPTERS)
+
+
+@app.post("/api/drafts/preview-txt")
+async def preview_txt(files: List[UploadFile] = File(...)):
+    result = []
+    left = txt_import.MAX_BYTES
+    try:
+        if not files or len(files) > txt_import.MAX_CHAPTERS:
+            raise ValueError("请选择 1 至 500 个 TXT 文件。")
+        for file in files:
+            raw = await file.read(left + 1)
+            left -= len(raw)
+            if left < 0:
+                raise ValueError("文件合计超过 20 MB，请分批导入。")
+            result.extend(txt_import.preview_file(file.filename, raw))
+            if len(result) > txt_import.MAX_CHAPTERS:
+                raise ValueError("每次最多导入 500 章，请分批导入。")
+        return {"chapters": sorted(result, key=lambda c: c["chapter_num"] or 1000000)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/drafts/import-txt")
+def import_txt(req: TxtDraftRequest):
+    try:
+        chapters = [c.model_dump() for c in req.chapters]
+        txt_import.validate(chapters)
+        return automator.start_batch(
+            book_id=req.book_id, chapters=sorted(chapters, key=lambda c: c["chapter_num"]),
+            mode="draft", dry_run=False, import_target=(req.fanqie_book_id, req.book_name))
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

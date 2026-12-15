@@ -25,7 +25,7 @@
 
     <nav class="tabs">
       <button class="tab-btn active" data-tab="workspace">发布工作台</button>
-      <button class="tab-btn" data-tab="drafts">草稿箱定时发布</button>
+      <button class="tab-btn" data-tab="drafts">草稿箱 · 导入与定时发布</button>
       <button class="tab-btn" data-tab="books">多书管理</button>
       <button class="tab-btn" data-tab="selectors">选择器配置</button>
     </nav>
@@ -46,7 +46,7 @@
         <span class="step-arrow">→</span>
         <span class="step-chip"><span class="step-num">2</span>登录成功后自动关闭窗口并获取你的书籍</span>
         <span class="step-arrow">→</span>
-        <span class="step-chip"><span class="step-num">3</span>导入本地 .txt 或切换到「草稿箱定时发布」</span>
+        <span class="step-chip"><span class="step-num">3</span>导入本地 .txt 或切换到「草稿箱 · 导入与定时发布」</span>
       </div>
       <button id="btn-hide-onboarding" class="btn btn-light btn-sm">隐藏提示</button>
     </div>
@@ -75,7 +75,7 @@
       <div class="kpi-card">
         <span class="kpi-label">草稿箱待排期</span>
         <span id="kpi-draft-count" class="kpi-value">0 篇</span>
-        <span class="kpi-sub">切至「草稿箱定时发布」拉取</span>
+        <span class="kpi-sub">切至草稿箱导入或拉取</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">当前执行状态</span>
@@ -299,11 +299,13 @@
               <label for="draft-book-select">目标连载小说</label>
               <select id="draft-book-select"></select>
             </div>
+            <button id="btn-txt-import" class="btn btn-outline full-width" style="margin-bottom:8px">＋ 导入 TXT 到草稿箱</button>
+            <input type="file" id="draft-txt-files" accept=".txt" multiple hidden />
             <button id="btn-fetch-drafts" class="btn btn-primary full-width">
               一键拉取该书草稿箱文章
             </button>
             <p class="hint-text" style="margin-top: 8px;">
-              直接读取番茄作家后台草稿箱中已保存的文章，不改动正文，按下方排期批量设置定时发布。
+              支持合并稿或多个单章 TXT。导入只存草稿，不会发布；定时发布需另行操作。
             </p>
           </div>
 
@@ -524,6 +526,20 @@
       </div>
     </section>
   </main>
+
+  <dialog id="txt-import" aria-labelledby="txt-heading">
+    <div class="modal-header">
+      <div><h3 id="txt-heading">导入 TXT 到草稿箱</h3><div id="txt-book"></div></div>
+      <button class="btn btn-light btn-sm" id="txt-close">取消</button>
+    </div>
+    <div class="txt-info">请核对分章、标题和正文。可直接改章号与标题；未识别章号时需手动填写。只保存勾选项，不发布。</div>
+    <div id="txt-list"></div>
+    <div class="txt-foot">
+      <label><input id="txt-all" type="checkbox" checked /> 全选</label>
+      <span id="txt-summary" role="status"></span>
+      <button class="btn btn-primary" id="txt-save">确认存入草稿箱</button>
+    </div>
+  </dialog>
 
   <!-- 章节正文预览弹窗 -->
   <div id="preview-modal" class="modal hidden">
