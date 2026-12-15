@@ -22,19 +22,19 @@ class RowChecks(unittest.TestCase):
     def test_unique_visible_result(self):
         for title in ("第37章 三更", "第 37 章\n三更", "第37章三更"):
             row = [title, *ROW[1:]]
-            self.assertEqual(_published_row([row], 37, "三更", NOW, NOW), ROW[4])
+            self.assertEqual(_published_row([row], 37, "三更", NOW, NOW), ("已发布", ROW[4]))
 
     def test_no_guessing_on_missing_duplicate_partial_or_wrong_state(self):
         for rows in ([], [ROW, ROW], [ROW, ["第37章 另一篇", *ROW[1:]]],
                      [["第137章 三更", *ROW[1:]]], [["第37章 三更续", *ROW[1:]]],
-                     [[ROW[0], "审核中", ROW[4]], ["第36章 前章", "已发布", ROW[4]]],
+                     [[ROW[0], "审核失败", ROW[4]], ["第36章 前章", "已发布", ROW[4]]],
                      [[ROW[0], "待发布", ROW[4]]], [[ROW[0], "已发布", "2026-12-15 21:46"]],
                      [[ROW[0], "已发布", "2026-12-15 21:44"]], [[ROW[0], "已发布", "—"]]):
             with self.subTest(rows=rows):
                 self.assertIsNone(_published_row(rows,37,"三更",NOW,NOW))
 
     def test_manual_can_confirm_historical_result(self):
-        self.assertEqual(_published_row([ROW],37,"三更",None,NOW.replace(day=16)),ROW[4])
+        self.assertEqual(_published_row([ROW],37,"三更",None,NOW.replace(day=16)),("已发布", ROW[4]))
 
     def test_reject_previously_published_or_uncertain_before_start(self):
         bot = FanqieAutomator()

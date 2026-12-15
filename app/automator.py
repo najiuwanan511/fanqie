@@ -35,6 +35,14 @@ class SubmissionUncertainError(EditorNavigationError):
     """Confirmation may have been sent; never record this as a failed attempt to retry."""
 
 
+class _AwaitingChapterList(SubmissionUncertainError):
+    """A single immediate submission is pending read-only reconciliation."""
+
+    def __init__(self, started):
+        super().__init__("章节管理尚未唯一确认本次提交，请勿重发。")
+        self.started = started
+
+
 class TaskStoppedError(RuntimeError):
     """用户主动停止任务时抛出。"""
 
@@ -370,7 +378,7 @@ def _published_row(rows, number, title, since, now):
     cells = candidates[0][1]
     states = [s for s in cells if s in _DRAFT_DENY or s in {"已驳回", "已拒绝", "草稿"}]
     stamps = [s for s in cells if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?", s)]
-    if states != ["已发布"] or len(stamps) != 1:
+    if states not in (["已发布"], ["审核中"]) or len(stamps) != 1:
         return None
     try:
         stamp = datetime.fromisoformat(stamps[0])
@@ -378,7 +386,7 @@ def _published_row(rows, number, title, since, now):
         return None
     if stamp > now or (since is not None and stamp < since.replace(second=0, microsecond=0)):
         return None
-    return stamps[0]
+    return states[0], stamps[0]
 
 
 def _require_book_manage(page, book_id, book_name=""):
@@ -1577,7 +1585,7 @@ class FanqieAutomator:
             window.__fpReceipt?.observer.disconnect();
             const roots = '[role=status],[role=alert],[aria-live=polite],[aria-live=assertive],.arco-message,.byte-message,.ant-message,[class*="message-success"],.arco-form-message,.arco-form-item-message,.arco-notification-content';
             const ok = mode === 'draft' ? /^(?:保存草稿成功|草稿保存成功|保存成功|已存草稿|已保存为草稿)$/ : mode === 'scheduled' ? /^(?:定时发布成功|定时发布设置成功|设置定时发布成功|预约发布成功|已成功设置定时发布)[！!。]?$/
-                                            : /^(发布成功|提交成功|送审成功|已提交审核)$/;
+                                            : /^(发布成功|提交成功|送审成功|已提交审核|提交审核成功|已提交[，,]预计[1-9]\d*(?:分钟|小时)内完成审核)[！!。]?$/;
             const problem = /失败|错误|不符合|不支持|不允许|不能|不可|必须|至少|请先|请选择|请设置|请重新|请检查|请修改|请填写|请稍后|请完成|超出|不足|异常|违规|风险提示|已过期|已存在|重复提交|晚于|早于|上限|限制/;
             const visible = e => e.isConnected && e.getClientRects().length > 0
                 && getComputedStyle(e).visibility === "visible" && !e.closest('[aria-hidden=true],[inert],[hidden]');
@@ -1591,8 +1599,9 @@ class FanqieAutomator:
                     const negative = el.closest('.arco-message-error,.arco-message-warning,.ant-message-error,.byte-message-error');
                     if (negative || problem.test(t)) {
                         if (mode === 'scheduled' && t.length <= 180) audit.issue ||= t;
-                    } else if (ok.test(t)) audit.receipt ||= t;
-                    else if (/^(发布成功|提交成功|送审成功|已提交审核|提交审核成功)[！!。]?$/.test(t)) audit.generic ||= t;
+                    } else if (ok.test(mode === 'publish_now' ? t.replace(/\s+/g, '') : t)) {
+                        audit.receipt ||= t;
+                    } else if (/^(发布成功|提交成功|送审成功|已提交审核|提交审核成功)[！!。]?$/.test(t)) audit.generic ||= t;
                 }
             };
             scan();
@@ -1685,8 +1694,11 @@ class FanqieAutomator:
             while time.monotonic() < deadline:
                 for scope in scopes:
                     try:
-                        if scope.evaluate("() => window.__fpReceipt?.receipt || ''"):
-                            return
+                        receipt = scope.evaluate("() => window.__fpReceipt?.receipt || ''")
+                        if receipt:
+                            if mode == "publish_now" and ("审核" in receipt or "送审" in receipt):
+                                return "in_review"
+                            return "success"
                     except Exception:
                         continue
                 page.wait_for_timeout(100)
@@ -2069,17 +2081,21 @@ class FanqieAutomator:
 
         started = _china_now()
         try:
-            self._submit_and_verify(page, editor_scope, confirm_btn, mode, after_submit_ms,
-                                    recheck=verify_schedule if mode == "scheduled" else None)
+            result = self._submit_and_verify(
+                page, editor_scope, confirm_btn, mode, after_submit_ms,
+                recheck=verify_schedule if mode == "scheduled" else None,
+            )
         except SubmissionUncertainError as exc:
-            if mode != "publish_now" or self._stop_requested or not self._pause_event.is_set():
+            if mode != "publish_now" or self._stop_requested:
                 raise
             self.emit_log("INFO", "未取得立即发布回执，正在只读刷新章节管理，不重复提交。")
-            when = self._read_published_chapter(page.context, book, chapter, since=started)
-            if not when:
-                raise SubmissionUncertainError("章节管理尚未唯一确认本次发布。请点击该章「核对」，不要直接重发。") from exc
-            self.emit_log("SUCCESS", f"章节管理已核对：第 {ch_num_str} 章《{chapter['title']}》已发布，时间 {when}。")
-            return "success"
+            match = self._read_published_chapter(page.context, book, chapter, since=started)
+            if not match:
+                raise _AwaitingChapterList(started) from exc
+            return self._confirm_list_result(chapter, match)
+        if result == "in_review":
+            self.emit_log("SUCCESS", f"第 {ch_num_str} 章《{chapter['title']}》提交成功，官网正在审核。")
+            return result
         self.emit_log("SUCCESS", f"《{chapter.get('title', '')}》收到本次平台提交回执。")
         return "success"
 
@@ -2247,29 +2263,44 @@ class FanqieAutomator:
             allow_typo_continue=allow_typo_continue,
         )
 
-    def _read_published_chapter(self, context, book, chapter, *, since=None):
-        """Use a separate list page. Never reload a form or click an action."""
+    @staticmethod
+    def _list_outcome(chapter, match):
+        state, stamp = match
+        status = "in_review" if state == "审核中" else "success"
+        label = "已提交，审核中" if status == "in_review" else "已发布"
+        return status, f"章节管理已核对：第 {chapter['chapter_num']} 章《{chapter['title']}》{label}，时间 {stamp}。"
+
+    def _confirm_list_result(self, chapter, match):
+        status, message = self._list_outcome(chapter, match)
+        self.emit_log("SUCCESS", message)
+        return status
+
+    def _read_published_chapter(self, context, book, chapter, *, since=None, attempts=3):
+        """Read only the matching book. Return (platform state, time), never click a form."""
         probe = None
+        bid, name = str(book.get("fanqie_book_id") or ""), book["book_name"]
+
+        def check_page():
+            self._check_control()
+            if not _same_book_manage(probe, bid, name):
+                raise SubmissionUncertainError("章节管理地址与作品不符，已停止核对，请勿重发。")
+
         try:
-            bid, name = str(book.get("fanqie_book_id") or ""), book["book_name"]
             if not re.fullmatch("[0-9]+", bid) or not name:
-                return None
+                raise SubmissionUncertainError("作品信息不完整，未核实提交，请勿重发。")
             url = f"https://fanqienovel.com/main/writer/chapter-manage/{bid}"
+            self._check_control()
             probe = context.new_page()
-            for attempt in range(3):
-                if self._stop_requested or not self._pause_event.is_set():
-                    return None
+            for attempt in range(attempts):
                 if attempt:
-                    if not _same_book_manage(probe, bid, name):
-                        return None
-                    self.emit_log("INFO", f"章节管理尚未确认，正在刷新（{attempt}/2）…")
+                    check_page()
+                    self.emit_log("INFO", f"章节管理尚未确认，正在刷新（{attempt}/{attempts-1}）…")
                     probe.reload(wait_until="domcontentloaded", timeout=8000)
                 else:
                     probe.goto(url, wait_until="domcontentloaded", timeout=8000)
                 end = time.monotonic() + 2.5
                 while time.monotonic() < end:
-                    if self._stop_requested or not self._pause_event.is_set() or not _same_book_manage(probe, bid, name):
-                        return None
+                    check_page()
                     rows = probe.evaluate(r"""() => {
                         const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === "visible"
                             && !el.closest('[hidden],[aria-hidden=true],[inert]');
@@ -2278,16 +2309,19 @@ class FanqieAutomator:
                             .filter(c => c.closest('tr,[role=row]') === row && visible(c))
                             .map(c => c.innerText || "")).filter(c => c.length >= 3);
                     }""")
-                    stamp = _published_row(rows, chapter["chapter_num"], chapter["title"], since, _china_now())
-                    if stamp:
+                    match = _published_row(rows, chapter["chapter_num"], chapter["title"], since, _china_now())
+                    if match:
                         names, _ = self._read_book_headings([probe], (), name)
-                        if (any(not check_book_name_match(name, n) for n in names)
-                                or not _same_book_manage(probe, bid, name)
-                                or self._stop_requested or not self._pause_event.is_set()):
-                            return None
-                        return stamp
+                        check_page()
+                        if any(not check_book_name_match(name, n) for n in names):
+                            raise SubmissionUncertainError("章节管理书名不一致，已停止核对，请勿重发。")
+                        return match
                     probe.wait_for_timeout(250)
             return None
+        except SubmissionUncertainError:
+            raise
+        except TaskStoppedError as exc:
+            raise SubmissionUncertainError("确认后已停止核对，提交结果待核对，请勿重发。") from exc
         except Exception as exc:
             self.emit_log("WARN", f"章节管理读取未完成（{type(exc).__name__}），未重发。")
             return None
@@ -2295,6 +2329,46 @@ class FanqieAutomator:
             if probe is not None:
                 try:
                     probe.close()
+                except Exception:
+                    pass
+
+    _RECHECK_OFFSETS = (15, 30, 60, 90)
+
+    def _recheck_submission(self, playwright, book_id, book, chapter, started):
+        """Repeat only the read in a separate background browser owned by this worker."""
+        ctx = None
+        try:
+            # Keep this chapter out of retries if the app exits while waiting.
+            storage.record_chapter_result(book_id, chapter["chapter_num"], chapter["title"],
+                                          "publish_now", "uncertain", message="等待官网同步", advance_last=False)
+            for index, offset in enumerate(self._RECHECK_OFFSETS, 1):
+                self._check_control()
+                delay = min(offset, max(0, offset - (_china_now() - started).total_seconds()))
+                self.emit_log("INFO", f"第 {chapter['chapter_num']} 章等待官网同步，{delay:.0f} 秒后自动核对"
+                                      f"（{index}/{len(self._RECHECK_OFFSETS)}），不会再次提交。")
+                self._sleep_with_control(delay)
+                self._check_control()
+                if storage.get_book(book_id) != book:
+                    raise SubmissionUncertainError("作品信息已变更，已停止自动核对，请勿重发。")
+                if ctx is None:
+                    ctx = self._launch_persistent_context(playwright, headless=True)
+                match = self._read_published_chapter(ctx, book, chapter, since=started, attempts=1)
+                if match:
+                    return self._confirm_list_result(chapter, match)
+            raise SubmissionUncertainError("多次只读核对仍未确认本次提交，请点「核对」，不要重发。")
+        except SubmissionUncertainError:
+            raise
+        except TaskStoppedError as exc:
+            raise SubmissionUncertainError("已停止自动核对，提交结果待核对，请勿重发。") from exc
+        except Exception as exc:
+            raise SubmissionUncertainError("自动核对中断，提交结果待核对，请勿重发。") from exc
+        finally:
+            if ctx is not None:
+                try:
+                    browser = ctx.browser
+                    ctx.close()
+                    if browser is not None:
+                        browser.close()
                 except Exception:
                     pass
 
@@ -2313,17 +2387,21 @@ class FanqieAutomator:
         with sync_playwright() as p:
             ctx = self._launch_persistent_context(p, headless=True)
             try:
-                when = self._read_published_chapter(ctx, book, dict(chapter_num=chapter_num, title=title))
+                chapter = dict(chapter_num=chapter_num, title=title)
+                match = self._read_published_chapter(ctx, book, chapter)
+            except SubmissionUncertainError as exc:
+                self.emit_log("WARN", str(exc))
+                return {"verified": False, "message": str(exc)}
             finally:
                 ctx.close()
-        if not when:
-            message = "当前章节列表未唯一确认「已发布」，未更改进度。请到官网确认，不要直接重发。"
+        if not match:
+            message = "当前章节列表未唯一确认「已发布」或「审核中」，未更改进度。请到官网确认，不要直接重发。"
             self.emit_log("WARN", message)
             return {"verified": False, "message": message}
         if storage.get_book(book_id) != book:
             raise ValueError("核对时作品信息已变化，未改写进度。")
-        message = f"章节管理已核对：第 {chapter_num} 章《{title}》已发布，时间 {when}。"
-        storage.record_chapter_result(book_id, chapter_num, title, "publish_now", "success", message=message)
+        status, message = self._list_outcome(chapter, match)
+        storage.record_chapter_result(book_id, chapter_num, title, "publish_now", status, message=message)
         with self._lock:
             st = self._status
             if (st.state == "uncertain" and st.mode == "publish_now" and st.book_id == book_id
@@ -2847,6 +2925,10 @@ class FanqieAutomator:
                                     allow_full_check=allow_full_check,
                                     allow_typo_continue=allow_typo_continue,
                                 )
+                            except _AwaitingChapterList as pending:
+                                if mode != "publish_now" or dry_run or import_target is not None:
+                                    raise
+                                result_status = self._recheck_submission(p, book_id, book, ch, pending.started)
                             except SubmissionUncertainError:
                                 if import_target is None:
                                     raise
@@ -2854,7 +2936,7 @@ class FanqieAutomator:
                             if import_target is not None:
                                 before = self._confirm_txt_draft(ctx, book_id, book, selectors, ch, before)
                                 result_status = "success"
-                            if result_status == "success":
+                            if result_status in ("success", "in_review"):
                                 storage.record_chapter_result(
                                     book_id=book_id,
                                     chapter_num=ch_num,
@@ -2862,7 +2944,8 @@ class FanqieAutomator:
                                     mode=mode,
                                     status=result_status,
                                     scheduled_at=scheduled_at,
-                                    message="已在官网草稿箱复核" if import_target else "执行成功",
+                                    message=("已在官网草稿箱复核" if import_target else
+                                             "已提交，审核中" if result_status == "in_review" else "执行成功"),
                                     advance_last=import_target is None,
                                 )
                             with self._lock:

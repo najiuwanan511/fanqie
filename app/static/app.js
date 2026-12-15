@@ -1087,7 +1087,7 @@ async function pollStatus() {
       let changed = false;
       for (const n of state.selectedNums) {
         const record = state.bookProgress.records?.[String(n)];
-        if (record?.mode === "publish_now" && ["success", "uncertain"].includes(record.status)) {
+        if (record?.mode === "publish_now" && ["success", "in_review", "uncertain"].includes(record.status)) {
           state.selectedNums.delete(n);
           changed = true;
         }
