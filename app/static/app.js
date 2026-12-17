@@ -56,7 +56,7 @@ function updateKpiStrip(taskStatus = null) {
   }
 
   $("#kpi-local-count").textContent = `${state.selectedNums.size} / ${state.chapters.length} 章`;
-  $("#kpi-draft-count").textContent = `${state.drafts.length} 篇`;
+  $("#kpi-draft-count").textContent = draftReadLabel() || `${state.drafts.length} 篇`;
 
   if (taskStatus) {
     const label = STATE_LABELS[taskStatus.state] || taskStatus.state;
@@ -479,13 +479,23 @@ $("#delete-confirm").addEventListener("click", async () => {
   finally { deleting = false; updateDeleteButtons(); }
 });
 
+function draftReadLabel() {
+  const fetch = state.draftFetch[state.activeBookId];
+  if (fetch?.source === "delete") return "";
+  if (fetch?.state === "running") return "加载中";
+  if (fetch?.state === "error") return "读取失败";
+  if (!fetch && !state.drafts.length) return "未拉取";
+  return "";
+}
+
 function renderDraftTable() {
   updateDeleteButtons();
   const tbody = $("#draft-tbody");
   const last = state.draftFetch[state.activeBookId];
   const note = last?.source === "delete" ? (last.state === "error" ? "缓存 · 请重新拉取 ｜ " :
                last.state === "running" ? "删除核对中 ｜ " : "") : "";
-  $("#draft-summary").textContent = note + `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
+  $("#kpi-draft-count").textContent = draftReadLabel() || `${state.drafts.length} 篇`;
+  $("#draft-summary").textContent = draftReadLabel() || note + `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
 
   if (state.drafts.length === 0) {
     const status = state.draftFetch[state.activeBookId];

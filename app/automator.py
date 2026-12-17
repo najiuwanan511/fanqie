@@ -31,6 +31,16 @@ class EditorNavigationError(RuntimeError):
     """编辑器未就绪时停止本批次，而不是将后续章节逐个记作失败。"""
 
 
+class _DraftIncomplete(EditorNavigationError):
+    """Retryable read only; never retry an edit, delete, or submission."""
+
+    def __init__(self, message, *, nonempty=False, zero_only=False, expected=None):
+        super().__init__(message)
+        self.expected = expected
+        self.nonempty = nonempty
+        self.zero_only = zero_only
+
+
 class SubmissionUncertainError(EditorNavigationError):
     """Confirmation may have been sent; never record this as a failed attempt to retry."""
 
@@ -704,24 +714,54 @@ def _verified_draft_rows(scope, config, *, wait=False, require_row_evidence=Fals
     return result
 
 
+_DRAFT_TOTAL = re.compile(r"^\s*共\s*([\d,，]+)\s*篇草稿\s*$")
+_DRAFT_EMPTY = re.compile(r"^\s*(?:暂(?:时)?无草稿(?:文章)?|草稿箱为空|还没有草稿|没有草稿)\s*$")
+
+
+def _draft_total(page):
+    # The counter may be a sibling of the panel/table, not a child of it.
+    labels = page.get_by_text(_DRAFT_TOTAL).evaluate_all(
+        """nodes => nodes.filter(e => e.getClientRects().length &&
+           getComputedStyle(e).visibility === 'visible').map(e => e.textContent)""")
+    counts = {int(m[1].replace(",", "").replace("，", "")) for label in labels
+              if (m := _DRAFT_TOTAL.fullmatch(label)) and re.search(r"\d", m[1])}
+    if len(counts) > 1:
+        raise _DraftIncomplete("页面同时显示多个草稿总数，未采用本次结果。", nonempty=True)
+    return next(iter(counts), None)
+
+
+def _draft_busy(page, scope):
+    if scope is not page and scope.get_attribute("aria-busy", timeout=1000) == "true":
+        return True
+    return bool(scope.locator("[aria-busy=true]:visible,.arco-spin-loading:visible,"
+                              ".arco-spin-icon:visible,.ant-spin-spinning:visible").count())
+
+
 def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None, book_id=None, book_name="", seen_ids=()):
     def rows_signature(items):
         return tuple((d["draft_id"],d["title"],d["word_count"]) for d,_ in items)
     stable = None
+    empty_since = None
+    empty_kind = None
+    saw_items = bool(previous)
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if book_id is not None:
             _require_book_manage(page, book_id, book_name)
+        total = _draft_total(page)
+        saw_items |= bool(total)
+        if _draft_busy(page, scope):
+            stable = empty_since = empty_kind = None
+            page.wait_for_timeout(150)
+            continue
         rows = _arco_drafts(scope, book_id) if book_id else None
-        is_arco = rows is not None
-        if not is_arco:
+        if rows is None:
             rows = _verified_draft_rows(scope, config, require_row_evidence=require_evidence)
         if book_id is not None:
             _require_book_manage(page, book_id, book_name)
         keys = tuple(row["draft_id"] for row, _ in rows)
-        if rows and keys != previous and not set(keys).intersection(seen_ids):
-            if previous is None and not is_arco and len(keys) == len(set(keys)):
-                return rows
+        saw_items |= bool(rows)
+        if rows and total != 0 and keys != previous and not set(keys).intersection(seen_ids):
             # During pagination both old and new rows can be visible together.
             if stable == rows_signature(rows):
                 if len(set(keys)) != len(keys):
@@ -730,24 +770,51 @@ def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None, bo
             stable = rows_signature(rows)
         else:
             stable = None
-        if not rows and previous is None:
-            empty = _first_visible(scope.get_by_text(re.compile(r"^\s*(?:暂(?:时)?无草稿(?:文章)?|草稿箱为空|还没有草稿|没有草稿|共\s*0\s*篇草稿)\s*$")))
-            if empty is not None:
-                return []
+        # Numeric 0 is also the site's initial placeholder. Never use it as
+        # a successful first read, or let it hide a partially painted table.
+        kind = None
+        if not saw_items and previous is None and not scope.locator(
+                "tbody tr:not(.arco-table-empty-row):visible, [data-draft-id]:visible").count():
+            if _first_visible(scope.get_by_text(_DRAFT_EMPTY)) is not None:
+                kind = "explicit"
+            elif total == 0:
+                kind = "counter"
+        if not kind or kind != empty_kind:
+            empty_since = time.monotonic() if kind else None
+            empty_kind = kind
         page.wait_for_timeout(150)
     if previous is not None:
-        raise EditorNavigationError("翻页后一直有重复编号或未加载完成，未将两页合并。")
-    raise EditorNavigationError("已打开草稿箱，但未读到可核对的草稿行或明确的空箱提示。")
+        raise _DraftIncomplete("翻页后一直有重复编号或未加载完成，未将两页合并。", nonempty=True)
+    if book_id is not None:
+        _require_book_manage(page, book_id, book_name)
+    total = _draft_total(page)
+    if (not saw_items and not total and empty_since is not None and
+            time.monotonic() - empty_since >= 2 and not _draft_busy(page, scope) and
+            not scope.locator("tbody tr:not(.arco-table-empty-row):visible, [data-draft-id]:visible").count()):
+        if empty_kind == "explicit" and _first_visible(scope.get_by_text(_DRAFT_EMPTY)) is not None:
+            return []
+        if empty_kind == "counter" and total == 0:
+            raise _DraftIncomplete("只读到计数 0，未确认草稿箱为空。", zero_only=True)
+    raise _DraftIncomplete("草稿箱加载未完成或没有明确空箱提示，未确认草稿数量。",
+                           nonempty=saw_items or bool(total))
 
 
 def _draft_pages(page, scope, config, require_evidence, *, book_id, book_name=""):
     previous = None
     seen = set()
+    expected = None
     for _ in range(50):
         rows = _wait_draft_rows(page, scope, config, require_evidence, previous=previous,
                                 book_id=book_id, book_name=book_name, seen_ids=seen)
         keys = tuple(row["draft_id"] for row, _ in rows)
         seen.update(keys)
+        total = _draft_total(page)
+        if total is not None:
+            if expected is not None and total != expected:
+                raise _DraftIncomplete("翻页期间官网草稿总数发生变化。", nonempty=True)
+            expected = total
+        if not rows and expected:
+            raise _DraftIncomplete("官网计数与空箱提示不符。", nonempty=True)
         yield rows
         if not rows:
             return
@@ -755,6 +822,9 @@ def _draft_pages(page, scope, config, require_evidence, *, book_id, book_name=""
             scope.locator("[title='下一页'], [aria-label='下一页'], [class*='pagination-next']")))
         if next_page is None or not next_page.is_enabled() or next_page.evaluate(
                 "(e) => !!e.closest('[disabled],[aria-disabled=true],[class*=-disabled]')"):
+            if expected is not None and len(seen) != expected:
+                raise _DraftIncomplete(f"官网显示 {expected} 篇，只核对到 {len(seen)} 篇，未采用不完整列表。",
+                                       nonempty=True, expected=expected)
             return
         previous = keys
         _require_book_manage(page, book_id, book_name)
@@ -1280,17 +1350,38 @@ class FanqieAutomator:
                     ctx = self._launch_persistent_context(p, headless=True)
                     try:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                        page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
-                        scope, require_evidence = _open_verified_drafts(page, fq_bid, draft_cfg, book_name=book["book_name"])
-                        unique = catalog.merge_drafts(
-                            row for rows in _draft_pages(page, scope, draft_cfg, require_evidence,
-                                                         book_id=fq_bid, book_name=book["book_name"])
-                            for row, _ in rows)
+                        prior_nonempty = False
+                        prior_total = None
+                        for attempt in range(2):
+                            page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
+                            scope, require_evidence = _open_verified_drafts(
+                                page, fq_bid, draft_cfg, book_name=book["book_name"])
+                            try:
+                                unique = catalog.merge_drafts(
+                                    row for rows in _draft_pages(page, scope, draft_cfg, require_evidence,
+                                                                 book_id=fq_bid, book_name=book["book_name"])
+                                    for row, _ in rows)
+                                if not unique and prior_nonempty:
+                                    raise _DraftIncomplete("两次读取结果冲突，未确认草稿箱为空。")
+                                total = _draft_total(page)
+                                if total is None:
+                                    total = prior_total
+                                if total is not None and total != len(unique):
+                                    raise _DraftIncomplete(
+                                        f"官网显示 {total} 篇，合并后仅 {len(unique)} 篇，未采用本次结果。",
+                                        nonempty=bool(total or unique), expected=total)
+                                break
+                            except _DraftIncomplete as exc:
+                                if attempt:
+                                    raise
+                                prior_nonempty = exc.nonempty
+                                prior_total = exc.expected
+                                self.emit_log("WARN", f"{exc} 正在重新拉取（1/1），仅刷新列表。")
                     finally:
                         ctx.close()
                 drafts = sorted(unique, key=lambda x: (x.get("chapter_num") is None, x.get("chapter_num") or 0, x.get("title", "")))
                 state = "success" if drafts else "empty"
-                message = f"已核对《{book['book_name']}》草稿箱，读取到 {len(drafts)} 篇草稿。" if drafts else f"官网提示《{book['book_name']}》草稿箱暂无草稿。"
+                message = f"已核对《{book['book_name']}》草稿箱，读取到 {len(drafts)} 篇草稿。" if drafts else f"已核对《{book['book_name']}》官网空箱提示，暂无草稿。"
                 self.emit_log("SUCCESS" if drafts else "INFO", message)
             except Exception as exc:
                 message = f"拉取草稿箱失败：{exc}"
@@ -2886,8 +2977,8 @@ class FanqieAutomator:
                 return next(edit for row, edit in rows if row == target)
         if target:
             raise EditorNavigationError("未找到原草稿，已停止删除。")
-        counts = scope.get_by_text(re.compile(r"^\s*共\s*\d+\s*篇草稿\s*$")).all_inner_texts()
-        if counts and any(int(re.search(r"\d+", value)[0]) != len(found) for value in counts):
+        total = _draft_total(page)
+        if total is not None and total != len(found):
             raise EditorNavigationError("官网草稿总数和完整分页不一致，已停止删除。")
         return found
 
@@ -3049,14 +3140,23 @@ class FanqieAutomator:
                             self.emit_log("INFO", f"正在删除《{name}》草稿：{target['title']}")
                             self._delete_one(page, book, cfg, target)
                             del live[key]
+                            previous_zero = False
                             for attempt in range(3):
                                 try:
                                     after = self._delete_snapshot(page, book, cfg)
-                                except EditorNavigationError:
+                                except EditorNavigationError as exc:
+                                    # Only after deleting the sole remaining verified ID:
+                                    # require two independent full waits if the site has no empty text.
+                                    zero = not live and isinstance(exc, _DraftIncomplete) and exc.zero_only
+                                    if zero and previous_zero:
+                                        after = {}
+                                        break
+                                    previous_zero = zero
                                     if attempt == 2:
                                         raise
                                     self._sleep_with_control(1)
                                     continue
+                                previous_zero = False
                                 if after == live:
                                     break
                                 self._sleep_with_control(1)
