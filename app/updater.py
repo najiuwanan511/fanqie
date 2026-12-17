@@ -1,4 +1,4 @@
-"""Check the pinned public GitHub release and verify the MSI before saving."""
+"""Check the pinned public GitHub release and verify the installer before saving."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -41,7 +41,8 @@ def installable_release(payload, current=VERSION):
     version = tag[1:]
     if version_parts(version) <= version_parts(current):
         return None
-    filename = f"FanqiePublisher-{version}-Windows-x64.msi"
+    ext = "exe" if version_parts(version) >= (1,6,21) else "msi"
+    filename = f"FanqiePublisher-{version}-Windows-x64.{ext}"
     expected_url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{filename}"
     assets = payload.get("assets", [])
     for item in assets if isinstance(assets, list) else []:
@@ -94,8 +95,9 @@ def download_update(release, destination, *, progress=None, cancel=None):
 
     checkpoint()
     destination = Path(destination)
-    if destination.suffix.casefold() != ".msi":
-        raise ValueError("请选择扩展名为 .msi 的文件。")
+    ext = ".exe" if version_parts(release.version) >= (1,6,21) else ".msi"
+    if destination.suffix.casefold() != ext or Path(release.filename).suffix.casefold() != ext:
+        raise ValueError(f"请选择扩展名为 {ext} 的文件。")
     temporary = None
     try:
         with _open(release.url, {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"},

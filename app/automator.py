@@ -598,6 +598,43 @@ def _open_verified_drafts(page, book_id, config, *, book_name=""):
     raise EditorNavigationError("草稿箱入口已点开，但未确认页面切到草稿视图；未导入章节管理页的数据。")
 
 
+def _arco_drafts(scope, book_id):
+    """Take one coherent DOM snapshot. Never combine row positions across a React repaint."""
+    data = scope.locator("tbody tr.arco-table-tr:visible").evaluate_all(r"""rows => rows.map(r => {
+        const actions = [...r.querySelectorAll('a[href*="enter_from=modifydraft"]')];
+        const preview = r.querySelector('.table-title a[href*="/main/writer/preview/"]');
+        return {links:actions.map(a=>a.getAttribute('href')), preview:preview?.getAttribute('href'),
+            title:preview?.innerText.trim(), cells:[...r.cells].map(c=>c.innerText.trim()),
+            tagged:r.dataset.draftId || r.dataset.itemId, state:r.dataset.status};
+    })""")
+    if not any(r["links"] for r in data):
+        return None
+    result = []
+    for r in data:
+        if len(r["links"]) != 1 or not r.get("title") or len(r["cells"]) < 4:
+            return []  # pending paint
+        link = r["links"][0]
+        bid, did = _editor_route(link)
+        preview = re.fullmatch(r"/main/writer/preview/(\d+)&(\d+)/?", urlsplit(r["preview"]).path)
+        if (bid != book_id or not did or not preview or preview.groups() != (bid, did)
+                or (r.get("tagged") and r["tagged"] != did)
+                or any(urlsplit(s).netloc not in ("","fanqienovel.com") for s in (link,r["preview"]))):
+            raise AntiMixupError("草稿的预览、编辑链接或书籍编号不一致，已停止。")
+        if r.get("state") not in (None, "", "draft", "drafted") or any(
+                re.match(r"已发布|待发布|审核|已提交|定时发布|已定时|已下架", c) for c in r["cells"][1:]):
+            raise EditorNavigationError("列表中出现非草稿状态，已停止。")
+        number = catalog.draft_title_parts(r["title"])[0]
+        words = catalog.nonnegative_int(r["cells"][1])
+        if words is None:
+            return []
+        # Resolve by ID, never by current row index; IDs are 19 digit strings.
+        edit = scope.locator(f'tr.arco-table-tr:visible a[href*="/publish/{did}/?enter_from=modifydraft"]')
+        if edit.count() == 0:
+            return []
+        result.append((dict(draft_id=did,chapter_num=number,title=r["title"],word_count=words,edit_url=""),edit))
+    return result
+
+
 def _verified_draft_rows(scope, config, *, wait=False, require_row_evidence=False):
     edit_names = re.compile(r"^\s*(?:编辑|继续写作|编辑草稿|继续编辑|继续创作|去编辑|编辑章节)\s*$")
     result = []
@@ -667,22 +704,39 @@ def _verified_draft_rows(scope, config, *, wait=False, require_row_evidence=Fals
     return result
 
 
-def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None, book_id=None, book_name=""):
+def _wait_draft_rows(page, scope, config, require_evidence, *, previous=None, book_id=None, book_name="", seen_ids=()):
+    def rows_signature(items):
+        return tuple((d["draft_id"],d["title"],d["word_count"]) for d,_ in items)
+    stable = None
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if book_id is not None:
             _require_book_manage(page, book_id, book_name)
-        rows = _verified_draft_rows(scope, config, require_row_evidence=require_evidence)
+        rows = _arco_drafts(scope, book_id) if book_id else None
+        is_arco = rows is not None
+        if not is_arco:
+            rows = _verified_draft_rows(scope, config, require_row_evidence=require_evidence)
         if book_id is not None:
             _require_book_manage(page, book_id, book_name)
         keys = tuple(row["draft_id"] for row, _ in rows)
-        if rows and keys != previous:
-            return rows
+        if rows and keys != previous and not set(keys).intersection(seen_ids):
+            if previous is None and not is_arco and len(keys) == len(set(keys)):
+                return rows
+            # During pagination both old and new rows can be visible together.
+            if stable == rows_signature(rows):
+                if len(set(keys)) != len(keys):
+                    raise EditorNavigationError("同页存在重复草稿编号，已停止。")
+                return rows
+            stable = rows_signature(rows)
+        else:
+            stable = None
         if not rows and previous is None:
-            empty = _first_visible(scope.get_by_text(re.compile(r"^\s*(?:暂(?:时)?无草稿(?:文章)?|草稿箱为空|还没有草稿|没有草稿)\s*$")))
+            empty = _first_visible(scope.get_by_text(re.compile(r"^\s*(?:暂(?:时)?无草稿(?:文章)?|草稿箱为空|还没有草稿|没有草稿|共\s*0\s*篇草稿)\s*$")))
             if empty is not None:
                 return []
         page.wait_for_timeout(150)
+    if previous is not None:
+        raise EditorNavigationError("翻页后一直有重复编号或未加载完成，未将两页合并。")
     raise EditorNavigationError("已打开草稿箱，但未读到可核对的草稿行或明确的空箱提示。")
 
 
@@ -691,11 +745,9 @@ def _draft_pages(page, scope, config, require_evidence, *, book_id, book_name=""
     seen = set()
     for _ in range(50):
         rows = _wait_draft_rows(page, scope, config, require_evidence, previous=previous,
-                                book_id=book_id, book_name=book_name)
+                                book_id=book_id, book_name=book_name, seen_ids=seen)
         keys = tuple(row["draft_id"] for row, _ in rows)
-        if keys in seen:
-            raise EditorNavigationError("草稿分页返回了重复页面，无法确认列表完整。")
-        seen.add(keys)
+        seen.update(keys)
         yield rows
         if not rows:
             return
@@ -2834,6 +2886,9 @@ class FanqieAutomator:
                 return next(edit for row, edit in rows if row == target)
         if target:
             raise EditorNavigationError("未找到原草稿，已停止删除。")
+        counts = scope.get_by_text(re.compile(r"^\s*共\s*\d+\s*篇草稿\s*$")).all_inner_texts()
+        if counts and any(int(re.search(r"\d+", value)[0]) != len(found) for value in counts):
+            raise EditorNavigationError("官网草稿总数和完整分页不一致，已停止删除。")
         return found
 
     def _delete_one(self, page, book, cfg, target):
@@ -2850,6 +2905,9 @@ class FanqieAutomator:
         action = row.locator("button,a,[role=button],span").filter(
             has_text=re.compile(r"^\s*(删除|删除草稿|删除章节)\s*$")).or_(
             row.locator('[title="删除"],[aria-label="删除"],[title="删除草稿"],[aria-label="删除草稿"]'))
+        # The writer's UI uses a font icon with no text or accessible name.
+        icon = row.locator("a[href*='enter_from=modifydraft'] + span.icon-delete.tomato-delete")
+        action = action.or_(icon)
         # Pin the clicked node, not its row position (React can sort rows between reads).
         buttons = [b for b in action.element_handles() if b.is_visible() and b.is_enabled()]
         buttons = [b for b in buttons if not any(
@@ -2869,6 +2927,15 @@ class FanqieAutomator:
                 const id=row.dataset.draftId || row.dataset.itemId;
                 if (id && id!==args.draft_id) return false;
                 if (row.dataset.status && !['draft','drafted'].includes(row.dataset.status)) return false;
+                if (b.matches('.icon-delete.tomato-delete')) {
+                    const preview=row.querySelector('.table-title a[href*="/main/writer/preview/"]');
+                    const edit=b.previousElementSibling;
+                    if (!preview || !edit || row.querySelectorAll('.icon-delete.tomato-delete').length!==1 ||
+                        preview.origin!==location.origin || edit.origin!==location.origin ||
+                        preview.pathname.replace(/\/$/,'')!=='/main/writer/preview/'+args.bid+'&'+args.draft_id ||
+                        edit.pathname.replace(/\/$/,'')!=='/main/writer/'+args.bid+'/publish/'+args.draft_id ||
+                        new URL(edit.href).searchParams.get("enter_from")!=="modifydraft") return false;
+                }
                 const text=row.innerText;
                 if (/已发布|审核|待发布|定时发布|已定时|已提交|发布成功|已下架|等待发布/.test(text)) return false;
                 const compact=s=>s.replace(/\s/g,'');
@@ -2877,41 +2944,67 @@ class FanqieAutomator:
                     (!args.word_count || cells.some(c=>Number(c.innerText.replace(/,/g,''))===args.word_count)) &&
                     (id || !/^\d+$/.test(args.draft_id) ||
                         [...row.querySelectorAll('a[href]')].some(a=>a.href.split(/\D+/).includes(args.draft_id)));
-            }""", target):
+            }""", dict(target, bid=bid)):
                 raise EditorNavigationError("草稿行、标题或状态发生变化，停止删除。")
 
-        dialogs = page.locator('[role=dialog]:visible,[role=alertdialog]:visible,dialog:visible,'
-                               '.arco-modal:visible,.arco-popconfirm:visible,.ant-modal:visible,.ant-popconfirm:visible')
-        if dialogs.count():
+        shells = page.locator('[role=dialog]:visible,[role=alertdialog]:visible,dialog:visible,'
+                              '.arco-modal:visible,.arco-popconfirm:visible,.ant-modal:visible,.ant-popconfirm:visible,'
+                              '.byte-modal:visible,.arco-modal-confirm:visible')
+        # Some sites render a plain div popup rather than a role=dialog.
+        official = page.get_by_text(re.compile(r"^\s*确定删除该草稿内容[?？]\s*$")).locator(
+            "xpath=ancestor::*[not(self::body) and not(self::html) and contains(.,'删除后该草稿不可恢复')"
+            " and .//*[normalize-space(.)='取消'] and .//*[normalize-space(.)='删除']][1]")
+        dialogs = shells.or_(official)
+        def visible_dialogs():
+            visible = [node for node in dialogs.element_handles() if node.is_visible()]
+            return [node for node in visible if not any(node.evaluate("(a,b)=>a.contains(b)", child)
+                                                        for child in visible if node is not child)]
+        if visible_dialogs():
             raise EditorNavigationError("草稿列表有其他弹窗，未操作。")
         check_target()
         btn.click(timeout=2500)
         deadline = time.monotonic() + 4
-        while time.monotonic() < deadline and not dialogs.count():
+        while True:
             self._check_control()
+            opened = visible_dialogs()
+            if len(opened) == 1 and "删除" in opened[0].inner_text():
+                break
+            if time.monotonic() >= deadline:
+                raise EditorNavigationError("未识别唯一的删除提示，已停止，请刷新草稿箱核对。")
             page.wait_for_timeout(100)
-        if dialogs.count() != 1:
-            raise EditorNavigationError("未识别唯一的删除提示，已停止，请刷新草稿箱核对。")
-        dialog = dialogs.element_handle(timeout=1200)
+        dialog = opened[0]
         text = re.sub(r"\s+", "", dialog.inner_text())
         title = re.sub(r"\s+", "", target["title"])
         named = any(left + title + right in text for left,right in ("《》","“”","「」","【】"))
         generic = re.search(r"(?:确认|确定|是否|真的|要)删除(?:该|本|此|这篇|这条|这份|当前)?(?:草稿|章节)(?:吗|么|[?？!！。，,]|删除后|取消)", text)
+        exact_prompt = re.fullmatch(r"确定删除该草稿内容[?？][×✕]?删除后该草稿不可恢复[，,]确认删除该草稿[?？]取消删除", text)
+        if btn.evaluate("b=>b.matches('.icon-delete.tomato-delete')") and not (exact_prompt or named):
+            raise EditorNavigationError("弹窗与草稿删除提示不符，未确认。")
         if (not re.search(r"(?:确认|确定|是否|真的|要)删除|删除(?:该|本|此|这|草稿|章节)", text)
-                or not (named or generic)
+                or not (named or generic or exact_prompt)
                 or (named and len(re.findall(r"[《“「【]", text)) != 1)
                 or re.search(r"全部|所有|批量|删除作品|删除书籍|删除小说|发布|审核", text)
                 or (not named and (not did.isdigit() or re.search(r"第.{1,8}章|[《“「【]", text)))):
             raise EditorNavigationError("删除提示没有唯一对应所选草稿，未确认删除。")
         confirm = [b for b in dialog.query_selector_all("button,[role=button]") if b.is_visible()
                    and b.is_enabled() and re.sub(r"\s+", "", b.inner_text()) in {"删除","确认删除","确定删除","确认","确定"}]
+        if not confirm and exact_prompt:
+            confirm = [b for b in dialog.query_selector_all("div,span,a") if b.is_visible()
+                       and b.evaluate("e=>!e.children.length && e.innerText.trim()==='删除' && !e.closest('[disabled],[aria-disabled=true]')")]
         if len(confirm) != 1 or re.sub(r"\s+", "", dialog.inner_text()) != text:
             raise EditorNavigationError("删除确认按钮不唯一或弹窗已变化，未确认。")
         check_target()
-        if dialogs.count() != 1 or re.sub(r"\s+", "", dialog.inner_text()) != text:
+        opened = visible_dialogs()
+        if (len(opened) != 1 or not dialog.evaluate("(a,b)=>a===b", opened[0])
+                or re.sub(r"\s+", "", dialog.inner_text()) != text):
             raise EditorNavigationError("删除弹窗发生变化，未确认。")
-        confirm[0].click(timeout=2500)
-        page.wait_for_timeout(800)
+        self._check_control()
+        self.emit_log("INFO", f"已定位唯一草稿及删除提示，确认一次：{target['title']}。")
+        confirm[0].click(timeout=3000)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and dialog.is_visible():
+            page.wait_for_timeout(120)
+        page.wait_for_timeout(400)
 
     @_serialized_start
     def start_draft_delete(self, book_id, bid, name, targets):
@@ -2920,6 +3013,9 @@ class FanqieAutomator:
         book = storage.get_book(book_id)
         if not book or not bid or (str(book.get("fanqie_book_id")), book["book_name"]) != (bid, name):
             raise ValueError("目标作品已变化，请重新拉取。")
+        with self._lock:
+            if self._draft_fetch.get(book_id, {}).get("state") == "error":
+                raise ValueError("上次操作未核实，请重新拉取官网草稿箱再删除。")
         cached = {d["draft_id"]: d for d in self.get_cached_drafts(book_id)}
         keys = [t["draft_id"] for t in targets]
         if (not keys or len(set(keys)) != len(keys) or
@@ -2931,8 +3027,7 @@ class FanqieAutomator:
             self._stop_requested = False
             self._status = TaskStatus(state="running", mode="delete_drafts", book_id=book_id, book_name=name,
                                       total=len(keys), dry_run=False, started_at=datetime.now().isoformat(" "))
-            self._draft_cache.pop(book_id, None)
-            self._draft_fetch[book_id] = dict(state="running", message="正在逐条核对并删除草稿…")
+            self._draft_fetch[book_id] = dict(state="running", source="delete", message="正在逐条核对并删除草稿…")
         def worker():
             self._browser_alive = True
             state, message, done = "error", "删除未完成", 0
@@ -2955,7 +3050,13 @@ class FanqieAutomator:
                             self._delete_one(page, book, cfg, target)
                             del live[key]
                             for attempt in range(3):
-                                after = self._delete_snapshot(page, book, cfg)
+                                try:
+                                    after = self._delete_snapshot(page, book, cfg)
+                                except EditorNavigationError:
+                                    if attempt == 2:
+                                        raise
+                                    self._sleep_with_control(1)
+                                    continue
                                 if after == live:
                                     break
                                 self._sleep_with_control(1)
@@ -2964,6 +3065,10 @@ class FanqieAutomator:
                             done += 1
                             with self._lock:
                                 self._status.completed = self._status.succeeded = done
+                                self._draft_cache[book_id] = sorted(after.values(), key=lambda d:d.get("chapter_num") or 1000000)
+                                self._draft_sync_version += 1
+                                self._draft_fetch[book_id] = dict(state="running", source="delete", version=self._draft_sync_version,
+                                    message=f"官网已核对移除 {done}/{len(keys)} 篇。")
                             self.emit_log("SUCCESS", f"草稿箱已核对移除：{target['title']}")
                             n = target.get("chapter_num")
                             rec = storage.get_book_progress(book_id)["records"].get(str(n), {})
@@ -3012,6 +3117,10 @@ class FanqieAutomator:
         book = storage.get_book(book_id)
         if not book:
             raise ValueError("未找到指定书籍配置")
+        with self._lock:
+            last = self._draft_fetch.get(book_id, {})
+            if last.get("source") == "delete" and last.get("state") == "error":
+                raise ValueError("上次删除未核实，请重新拉取草稿箱再排期。")
         drafts = catalog.merge_drafts(drafts)
         verified = {row["draft_id"]: row for row in self.get_cached_drafts(book_id)}
         if not drafts or any(d["draft_id"] not in verified or

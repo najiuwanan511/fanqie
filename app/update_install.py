@@ -17,7 +17,7 @@ from .updater import Release, download_update, version_parts, ASSET_LIMIT
 from .version import VERSION
 
 
-REG_KEY = r"Software\FanqiePublisher\Installer"
+REG_KEY = r"Software\FanqiePublisher\DesktopSetup"
 UPGRADE_CODE = "{B63F330C-E55C-46AF-AD58-925969E063A3}"
 APP_EXE = "FanqiePublisher.exe"
 HELPER_EXE = "FanqieUpdateWorker.exe"
@@ -69,7 +69,7 @@ def prepare_update(release: Release, updates: Path, *, progress=None, cancel=Non
 def begin_handoff(job, release, executable, helper):
     executable = executable.resolve(strict=True)
     if registered_install() != (executable, VERSION):
-        raise ValueError("当前程序不是通过 MSI 安装的此版本。")
+        raise ValueError("当前程序与独立安装版登记的路径或版本不符。")
     request = {"pid": os.getpid(), "exe": str(executable), "old_version": VERSION,
                "version": release.version, "size": release.size, "sha256": release.digest}
     (job / "request.json").write_text(json.dumps(request), encoding="utf-8")
@@ -81,7 +81,7 @@ def begin_handoff(job, release, executable, helper):
                             creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def _verify_msi(path, size, digest):
+def _verify_package(path, size, digest):
     if type(size) is not int or not 0 < size <= ASSET_LIMIT or path.stat().st_size != size:
         raise ValueError("更新安装包大小与记录不符。")
     with path.open("rb") as source:
@@ -147,6 +147,46 @@ def _open_parent(pid, executable):
     return kernel, handle
 
 
+def _verify_setup_identity(path, expected):
+    """Check PE identity in addition to the pinned GitHub asset size and digest."""
+    lib = ctypes.WinDLL("version", use_last_error=True)
+    name = str(path)
+    size = lib.GetFileVersionInfoSizeW(name, None)
+    if not 0 < size <= 1024 * 1024:
+        raise ValueError("安装程序缺少版本信息。")
+    buf = ctypes.create_string_buffer(size)
+    if not lib.GetFileVersionInfoW(name, 0, size, buf):
+        raise ValueError("安装程序版本读取失败。")
+
+    def query(key):
+        ptr, n = ctypes.c_void_p(), wintypes.UINT()
+        if not lib.VerQueryValueW(buf, key, ctypes.byref(ptr), ctypes.byref(n)) or not n.value:
+            raise ValueError("安装程序标识不完整。")
+        return ptr, n.value
+
+    trans, n = query(r"\VarFileInfo\Translation")
+    if n < 4:
+        raise ValueError("安装程序语言无效。")
+    language, codepage = (ctypes.c_ushort * 2).from_address(trans.value)
+    prefix = f"\\StringFileInfo\\{language:04x}{codepage:04x}\\"
+    def value(key):
+        ptr, length = query(prefix + key)
+        return ctypes.wstring_at(ptr, length).rstrip("\0 ")
+    if value("ProductName") != "FanqiePublisher.Desktop" or value("ProductVersion") != expected:
+        raise ValueError("独立安装包的产品或版本不符。")
+
+
+def setup_command(setup, folder, log):
+    return [str(setup), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+            "/NOCLOSEAPPLICATIONS", "/RESTARTEXITCODE=3010", f"/DIR={folder}", f"/LOG={log}"]
+
+
+def _run_setup(setup, folder, log):
+    ctypes.windll.kernel32.SetDllDirectoryW(None)
+    return subprocess.run(setup_command(setup, folder, log), executable=str(setup),
+                          cwd=log.parent, check=False, creationflags=subprocess.CREATE_NO_WINDOW).returncode
+
+
 def _system_msiexec():
     buf = ctypes.create_unicode_buffer(32768)
     if not ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf)):
@@ -209,7 +249,7 @@ def run_helper(job: Path):
     old_closed = False
     exe = None
     lock = None
-    msi = None
+    package = None
     state, message = "failed", "更新未运行。"
     try:
         request = json.loads((job / "request.json").read_text(encoding="utf-8"))
@@ -232,14 +272,28 @@ def run_helper(job: Path):
             kernel.CloseHandle(handle)
         if registered_install() != (exe, old):
             raise ValueError("准备阶段的安装位置或版本已发生变化。")
-        msi = job / f"FanqiePublisher-{new}-Windows-x64.msi"
-        _verify_msi(msi, request["size"], request["sha256"])
-        properties = _msi_properties(msi)
-        if properties.get("UpgradeCode", "").upper() != UPGRADE_CODE or properties.get("ProductVersion") != new:
-            raise ValueError("安装包的产品标识或版本不符。")
         log = job / "install.log"
-        code = _run_installer(msi, exe.parent, log)
-        state, message = _after_install(exe, new, code, log)
+        if version_parts(new) >= (1, 6, 21):
+            package = job / f"FanqiePublisher-{new}-Windows-x64.exe"
+            _verify_package(package, request["size"], request["sha256"])
+            _verify_setup_identity(package, new)
+            code = _run_setup(package, exe.parent, log)
+            if code == 3010:
+                state, message = "reboot", "需重启 Windows 完成更新，未自动重启。"
+            elif code:
+                state, message = "failed", f"独立安装未完成（{code}），请查看安装日志。"
+            elif registered_install() != (exe, new):
+                state, message = "failed", "未确认新版已安装在原目录，请检查安装日志。"
+            else:
+                state, message = "ok", f"已在原目录更新到 {new}。"
+        else:  # pre-1.6.21 fixtures only; a current worker rejects downgrades above
+            package = job / f"FanqiePublisher-{new}-Windows-x64.msi"
+            _verify_package(package, request["size"], request["sha256"])
+            properties = _msi_properties(package)
+            if properties.get("UpgradeCode", "").upper() != UPGRADE_CODE or properties.get("ProductVersion") != new:
+                raise ValueError("安装包的产品标识或版本不符。")
+            code = _run_installer(package, exe.parent, log)
+            state, message = _after_install(exe, new, code, log)
     except Exception as exc:
         state, message = "failed", str(exc)
     finally:
@@ -251,9 +305,9 @@ def run_helper(job: Path):
         return 1
     report = job / "result.json"
     report.write_text(json.dumps({"state": state, "message": message}, ensure_ascii=False), encoding="utf-8")
-    if state == "ok" and msi is not None:
+    if state == "ok" and package is not None:
         try:
-            msi.unlink()
+            package.unlink()
         except OSError:
             pass
     if state != "reboot" and exe and exe.is_file():

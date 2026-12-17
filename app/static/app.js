@@ -429,7 +429,9 @@ $("#btn-fetch-drafts").addEventListener("click", async () => {
 const deleteModal = $("#delete-drafts");
 let deleteRequest = null, deleting = false, draftBusy = false;
 function updateDeleteButtons() {
-  const busy = deleting || draftBusy || state.draftFetch[state.activeBookId]?.state === "running";
+  const last = state.draftFetch[state.activeBookId];
+  const busy = deleting || draftBusy || last?.state === "running" ||
+               (last?.source === "delete" && last.state === "error");
   $("#btn-draft-delete").disabled = busy || !state.selectedDraftIds.size;
   $$(".delete-one").forEach(b => { b.disabled = busy; });
 }
@@ -467,7 +469,11 @@ $("#delete-confirm").addEventListener("click", async () => {
   try {
     await apiFetch("/api/drafts/delete", {method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({...req, confirmed:true})});
-    if (state.activeBookId === req.book_id) resetDraftSelection();
+    if (state.activeBookId === req.book_id) {
+      state.draftFetch[req.book_id] = {state:"running", source:"delete"};
+      state.selectedDraftIds.clear();
+      renderDraftTable();
+    }
     showToast("正在逐条核对并删除官网草稿，请查看运行日志。");
   } catch (err) { showToast(err.message, "error"); }
   finally { deleting = false; updateDeleteButtons(); }
@@ -476,7 +482,10 @@ $("#delete-confirm").addEventListener("click", async () => {
 function renderDraftTable() {
   updateDeleteButtons();
   const tbody = $("#draft-tbody");
-  $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
+  const last = state.draftFetch[state.activeBookId];
+  const note = last?.source === "delete" ? (last.state === "error" ? "缓存 · 请重新拉取 ｜ " :
+               last.state === "running" ? "删除核对中 ｜ " : "") : "";
+  $("#draft-summary").textContent = note + `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
 
   if (state.drafts.length === 0) {
     const status = state.draftFetch[state.activeBookId];
@@ -1117,7 +1126,8 @@ async function pollStatus() {
     $("#btn-txt-import").disabled = txtPending || isRunning || isPaused || draftStatus?.state === "running";
     draftBusy = isRunning || isPaused;
     updateDeleteButtons();
-    $("#btn-start-draft-schedule").disabled = draftBusy;
+    $("#btn-start-draft-schedule").disabled = draftBusy || draftStatus?.state === "running" ||
+      (draftStatus?.source === "delete" && draftStatus.state === "error");
     $("#btn-start-task").disabled = checkingChapter || isRunning || isPaused;
     $("#btn-pause-task").disabled = !isRunning;
     $("#btn-resume-task").disabled = !isPaused;

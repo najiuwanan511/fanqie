@@ -202,7 +202,7 @@ def main(report_path: Path | None = None, update_result: Path | None = None) -> 
             if install is not None and selected is install:
                 update_work("auto", lambda **kw: (result, update_install.prepare_update(result, updates, **kw)), result.size)
             elif selected is save:
-                path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 安装包 (*.msi)")
+                path, _ = QFileDialog.getSaveFileName(window, "保存并校验安装包", str(Path.home() / "Downloads" / result.filename), "Windows 独立安装包 (*.exe)")
                 if path:
                     update_work("download", lambda **kw: download_update(result, path, **kw), result.size)
 
@@ -365,6 +365,10 @@ if __name__ == "__main__":
     desktop_lock = None
     try:
         if sys.platform == "win32":
+            import ctypes
+            # Setup/uninstall check this mutex; never close an active publishing window.
+            ctypes.windll.kernel32.CreateMutexW.restype = ctypes.c_void_p
+            desktop_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "FanqiePublisher.Desktop.Running")
             desktop_lock = update_install.acquire_lock(APP_DIR / "desktop.lock")
             installation_lock = update_install.acquire_lock(APP_DIR / "installing.lock")
             if installation_lock is not None:
