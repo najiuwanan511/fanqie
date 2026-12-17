@@ -402,9 +402,6 @@ async function loadCachedDrafts(bookId) {
     $("#btn-fetch-drafts").disabled = state.draftFetch[bookId]?.state === "running";
     state.draftScheduleMap = {};
     state.selectedDraftIds.clear();
-    if (state.draftFetch[bookId]?.source !== "txt") {
-      state.drafts.forEach((d) => state.selectedDraftIds.add(d.draft_id));
-    }
     renderDraftTable();
     updateKpiStrip();
   } catch (_) {}
@@ -429,14 +426,62 @@ $("#btn-fetch-drafts").addEventListener("click", async () => {
   }
 });
 
+const deleteModal = $("#delete-drafts");
+let deleteRequest = null, deleting = false, draftBusy = false;
+function updateDeleteButtons() {
+  const busy = deleting || draftBusy || state.draftFetch[state.activeBookId]?.state === "running";
+  $("#btn-draft-delete").disabled = busy || !state.selectedDraftIds.size;
+  $$(".delete-one").forEach(b => { b.disabled = busy; });
+}
+function reviewDeletion(rows) {
+  const book = state.books.find(b => b.id === state.activeBookId);
+  if (!book || !rows.length || deleting || draftBusy) return;
+  if (rows.length > 100) return showToast("一次最多删除 100 篇，请分批勾选。", "error");
+  deleteRequest = {book_id:book.id, fanqie_book_id:String(book.fanqie_book_id), book_name:book.book_name,
+    drafts:rows.map(({draft_id, chapter_num, title, word_count}) => ({draft_id, chapter_num, title, word_count}))};
+  $("#delete-book").textContent = "《" + book.book_name + "》 · 共 " + rows.length + " 篇";
+  $("#delete-list").replaceChildren(...rows.map(d => {
+    const li = document.createElement("li");
+    li.textContent = d.title + (d.word_count ? " · " + d.word_count + " 字" : "");
+    return li;
+  }));
+  $("#delete-ack").checked = false;
+  $("#delete-confirm").disabled = true;
+  $("#delete-confirm").textContent = "确认删除 " + rows.length + " 篇";
+  deleteModal.showModal();
+  $("#delete-list").scrollTop = 0;
+  $("#delete-cancel").focus();
+}
+$("#btn-draft-delete").addEventListener("click", () =>
+  reviewDeletion(state.drafts.filter(d => state.selectedDraftIds.has(d.draft_id))));
+$("#delete-cancel").addEventListener("click", () => deleteModal.close());
+deleteModal.addEventListener("close", () => { deleteRequest = null; });
+$("#delete-ack").addEventListener("change", e => { $("#delete-confirm").disabled = !e.target.checked; });
+$("#delete-confirm").addEventListener("click", async () => {
+  const req = deleteRequest;
+  if (!req || deleting || !$("#delete-ack").checked) return;
+  deleteModal.close();
+  if (req.book_id !== state.activeBookId || draftBusy) return showToast("作品或任务已变化，请重新核对。","error");
+  deleting = true;
+  updateDeleteButtons();
+  try {
+    await apiFetch("/api/drafts/delete", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...req, confirmed:true})});
+    if (state.activeBookId === req.book_id) resetDraftSelection();
+    showToast("正在逐条核对并删除官网草稿，请查看运行日志。");
+  } catch (err) { showToast(err.message, "error"); }
+  finally { deleting = false; updateDeleteButtons(); }
+});
+
 function renderDraftTable() {
+  updateDeleteButtons();
   const tbody = $("#draft-tbody");
   $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
 
   if (state.drafts.length === 0) {
     const status = state.draftFetch[state.activeBookId];
     const message = status?.message || "点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱";
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">' + escapeHtml(message) + '</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">' + escapeHtml(message) + '</td></tr>';
     $("#chk-draft-master").checked = false;
     return;
   }
@@ -453,16 +498,21 @@ function renderDraftTable() {
           <td>${d.word_count || "—"}</td>
           <td>${sched ? escapeHtml(sched.publish_date) : "—"}</td>
           <td>${sched ? escapeHtml(sched.publish_time) : "—"}</td>
+          <td><button class="btn btn-danger btn-sm delete-one">删除</button></td>
         </tr>
       `;
     })
     .join("");
 
+  $$(".delete-one").forEach((b,i) => b.addEventListener("click", () => reviewDeletion([state.drafts[i]])));
+  updateDeleteButtons();
   $$(".chk-draft").forEach((cb) => {
     cb.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
       if (e.target.checked) state.selectedDraftIds.add(id);
       else state.selectedDraftIds.delete(id);
+      $("#chk-draft-master").checked = state.selectedDraftIds.size === state.drafts.length;
+      updateDeleteButtons();
       $("#draft-summary").textContent = `共 ${state.drafts.length} 篇草稿 · 已选 ${state.selectedDraftIds.size} 篇`;
     });
   });
@@ -564,7 +614,7 @@ $("#btn-start-draft-schedule").addEventListener("click", async () => {
   const typoNote = allowTypoContinue ? "\n如官网仅提示错别字未修改，将按原稿继续，不修改正文。" : "";
   const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
   const draftPrompt = dryRun ? "确认试跑首篇草稿？不会点击确认发布。" : `确认正式将这 ${selected.length} 篇草稿设置为定时发布？`;
-  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(draftPrompt + checkNote + typoNote)) {
+  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(draftPrompt + (dryRun ? "" : "\n同书重名时将修改官网草稿标题为数字章号，官网可能自动保存。") + checkNote + typoNote)) {
     return;
   }
 
@@ -672,10 +722,13 @@ async function verifyChapter(num) {
     if (Number(b.dataset.num) === num) b.textContent = "核对中";
   });
   try {
+    const record = state.bookProgress.records?.[String(num)];
+    const title = record?.mode === "publish_now" && ["uncertain","in_review","success"].includes(record.status)
+      ? record.title || ch.title : ch.title;
     const result = await apiFetch("/api/chapters/verify-published", {
       method: "POST", headers: {"Content-Type":"application/json"},
       body: JSON.stringify({book_id:book.id, fanqie_book_id:String(book.fanqie_book_id),
-        book_name:book.book_name, chapter_num:num, title:ch.title})
+        book_name:book.book_name, chapter_num:num, title})
     });
     showToast(result.message, result.verified ? "success" : "info");
     if (result.verified && book.id === state.activeBookId) {
@@ -732,7 +785,7 @@ function renderChapterTable() {
         <tr>
           <td><input type="checkbox" class="chk-chapter" data-num="${num}" ${checked} /></td>
           <td>第 ${num} 章</td>
-          <td>${escapeHtml(ch.title)}</td>
+          <td>${escapeHtml(ch.title)}${rec?.title && rec.title !== ch.title && ["in_review","success","uncertain"].includes(rec.status) ? " · 提交标题：" + escapeHtml(rec.title) : ""}</td>
           <td>${ch.word_count}</td>
           <td>${statusBadge}</td>
           <td>${escapeHtml(schedText)}</td>
@@ -953,7 +1006,7 @@ $("#btn-start-task").addEventListener("click", async () => {
   const typoNote = allowTypoContinue ? "\n如官网仅提示错别字未修改，将按原稿继续，不修改正文。" : "";
   const checkNote = allowFullCheck ? "\n如官网要求先检测，将选择「全面检测」，可能消耗每章的检测次数。" : "";
   const runPrompt = dryRun ? "确认试跑首章？不会点击确认发布。" : `确认正式执行？\n模式：${mode}\n章节数：${selected.length} 章`;
-  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(runPrompt + checkNote + typoNote)) {
+  if ((!dryRun || allowFullCheck || allowTypoContinue) && !confirm(runPrompt + "\n重名标题自动改为数字章号，不改原文件。" + checkNote + typoNote)) {
     return;
   }
 
@@ -1062,7 +1115,9 @@ async function pollStatus() {
     const isRunning = st.state === "running";
     const isPaused = st.state === "paused";
     $("#btn-txt-import").disabled = txtPending || isRunning || isPaused || draftStatus?.state === "running";
-    $("#btn-start-draft-schedule").disabled = isRunning || isPaused;
+    draftBusy = isRunning || isPaused;
+    updateDeleteButtons();
+    $("#btn-start-draft-schedule").disabled = draftBusy;
     $("#btn-start-task").disabled = checkingChapter || isRunning || isPaused;
     $("#btn-pause-task").disabled = !isRunning;
     $("#btn-resume-task").disabled = !isPaused;
@@ -1230,6 +1285,13 @@ function validateTxtRows() {
     else if (duplicate) issue ||= "第 " + n + " 章重复，请修改或取消勾选。";
     else if (missing) issue ||= "第 " + n + " 章标题应为 1–200 字。";
   }
+  const seen = new Set();
+  for (const r of txtRows) r.hint.textContent = "";
+  for (const r of [...rows].sort((a,b) => Number(a.number.value) - Number(b.number.value))) {
+    const title = r.title.value.normalize("NFKC").trim().replace(/\s+/g," ").toLowerCase();
+    if (title && seen.has(title)) r.hint.textContent = "同批重名 · 预计标题：" + Number(r.number.value);
+    seen.add(title);
+  }
   $("#txt-all").checked = rows.length === txtRows.length;
   $("#txt-all").indeterminate = rows.length > 0 && rows.length < txtRows.length;
   $("#txt-summary").textContent = issue || ("已选 " + rows.length + " / " + txtRows.length + " 章 · 按章号升序导入");
@@ -1258,7 +1320,10 @@ function previewTxt(chapters) {
       item.querySelector("pre").textContent = details.open ? ch.content : "";
     });
     $("#txt-list").appendChild(item);
-    return { checked, number, title, content: ch.content };
+    const hint = document.createElement("small");
+    hint.className = "rename-hint";
+    item.insertBefore(hint, details);
+    return { checked, number, title, hint, content: ch.content };
   });
   txtModal.showModal();
   $("#txt-list").scrollTop = 0;

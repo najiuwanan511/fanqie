@@ -87,7 +87,7 @@ def check_conflicts(chapters, drafts, records):
     conflicts = []
     for ch in chapters:
         n = ch["chapter_num"]
-        if n in existing or records.get(str(n), {}).get("status") in ("success", "in_review"):
+        if n in existing or records.get(str(n), {}).get("status") in ("success", "in_review", "uncertain"):
             conflicts.append(str(n))
     if conflicts:
         raise ValueError("草稿箱或本地提交记录中已有章号 " + "、".join(conflicts[:12]) +

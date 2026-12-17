@@ -2772,6 +2772,26 @@ class FanqieAutomator:
                 if expected_num is not None and actual_num != expected_num:
                     continue
                 self._verify_anti_mixup(candidate, book, selectors, stage_label="草稿定时发布前", editor_scope=editor)
+                replacement = draft.get("rename_to")
+                if replacement and dry_run:
+                    self.emit_log("INFO", f"试跑保留官网草稿原题，正式排期将改为《{replacement}》。")
+                elif replacement:
+                    if number is None or not expected_num or replacement != str(expected_num):
+                        raise EditorNavigationError("未确认独立章号及标题栏，未修改草稿。")
+                    def fields():
+                        form = self._editor_form_scope(candidate, editor_cfg, book_id, draft_id)
+                        if not form or form[0] is not editor:
+                            raise EditorNavigationError("草稿编辑器变化，未提交。")
+                        return form[1]
+                    body = _read_editor_value(form[1][2])
+                    self._verify_written_chapter(candidate, fields, replacement, actual, body)
+                    self._check_control()
+                    field.fill(replacement, timeout=3000)
+                    field.blur(timeout=2000)
+                    self._verify_written_chapter(candidate, fields, replacement, replacement, body, settle=True)
+                    self._verify_anti_mixup(candidate, book, selectors, stage_label="草稿标题修改后", editor_scope=editor)
+                    draft["title"] = f"第{expected_num}章 {replacement}"
+                    self.emit_log("INFO", f"已核对重名草稿新标题《{replacement}》，章号及正文未变。")
                 try:
                     return self._complete_publish_modal(
                         page=candidate, book=book, chapter=draft, mode="scheduled",
@@ -2793,6 +2813,187 @@ class FanqieAutomator:
                     raise SubmissionUncertainError(f"{exc} {detail}") from exc
             page.wait_for_timeout(180)
         raise EditorNavigationError("点击「编辑」后未核对到对应草稿的章号、标题或正文区；本章未提交。")
+
+    def _delete_snapshot(self, page, book, cfg, target=None):
+        """Scan unmerged rows; never accept a duplicate ID or a guessed chapter match."""
+        bid, name = str(book["fanqie_book_id"]), book["book_name"]
+        self._check_control()
+        page.goto(book["writer_url"], wait_until="domcontentloaded", timeout=20000)
+        scope, evidence = _open_verified_drafts(page, bid, cfg, book_name=name)
+        found = {}
+        for rows in _draft_pages(page, scope, cfg, evidence, book_id=bid, book_name=name):
+            self._check_control()
+            for row, edit in rows:
+                key = row["draft_id"]
+                if key in found:
+                    raise EditorNavigationError("草稿编号不唯一，已停止删除。")
+                found[key] = row
+            if target and target["draft_id"] in found:
+                if found[target["draft_id"]] != target:
+                    raise EditorNavigationError("草稿内容标识已变化，未删除。")
+                return next(edit for row, edit in rows if row == target)
+        if target:
+            raise EditorNavigationError("未找到原草稿，已停止删除。")
+        return found
+
+    def _delete_one(self, page, book, cfg, target):
+        bid, name = str(book["fanqie_book_id"]), book["book_name"]
+        edit = self._delete_snapshot(page, book, cfg, target)
+        href = edit.get_attribute("href", timeout=1500) or ""
+        linked_book, linked_id = _editor_route(href)
+        did = target["draft_id"]
+        query = parse_qs(urlsplit(href).query)
+        ids = [v for k in ("draft_id","chapter_id","item_id") for v in query.get(k, [])]
+        if (linked_book and linked_book != bid) or (linked_id and linked_id != did) or any(v != did for v in ids):
+            raise AntiMixupError("草稿链接与所选作品或草稿不一致，停止删除。")
+        row = edit.locator("xpath=ancestor::*[self::tr or @role='row' or contains(@class,'draft-item')][1]")
+        action = row.locator("button,a,[role=button],span").filter(
+            has_text=re.compile(r"^\s*(删除|删除草稿|删除章节)\s*$")).or_(
+            row.locator('[title="删除"],[aria-label="删除"],[title="删除草稿"],[aria-label="删除草稿"]'))
+        # Pin the clicked node, not its row position (React can sort rows between reads).
+        buttons = [b for b in action.element_handles() if b.is_visible() and b.is_enabled()]
+        buttons = [b for b in buttons if not any(
+            b.evaluate("(b,c)=>b.contains(c)", c) for c in buttons if c is not b)]
+        if len(buttons) != 1:
+            raise EditorNavigationError("所选行没有唯一的「删除」按钮，未操作。")
+        btn = buttons[0]
+        def check_target():
+            self._check_control()
+            _require_book_manage(page, bid, name)
+            headings, _ = self._read_book_headings([page], (), name)
+            if any(not check_book_name_match(name, title) for title in headings):
+                raise AntiMixupError("草稿箱书名与所选作品不一致，停止删除。")
+            if not btn.evaluate(r"""(b, args) => {
+                const row=b.closest('tr,[role=row],[class*="draft-item"]');
+                if (!row || !row.isConnected || !row.getClientRects().length) return false;
+                const id=row.dataset.draftId || row.dataset.itemId;
+                if (id && id!==args.draft_id) return false;
+                if (row.dataset.status && !['draft','drafted'].includes(row.dataset.status)) return false;
+                const text=row.innerText;
+                if (/已发布|审核|待发布|定时发布|已定时|已提交|发布成功|已下架|等待发布/.test(text)) return false;
+                const compact=s=>s.replace(/\s/g,'');
+                const cells=[...row.querySelectorAll('td,[role=cell],[role=gridcell],[data-draft-title],.chapter-title,.draft-title')];
+                return cells.some(c=>compact(c.innerText)===compact(args.title)) &&
+                    (!args.word_count || cells.some(c=>Number(c.innerText.replace(/,/g,''))===args.word_count)) &&
+                    (id || !/^\d+$/.test(args.draft_id) ||
+                        [...row.querySelectorAll('a[href]')].some(a=>a.href.split(/\D+/).includes(args.draft_id)));
+            }""", target):
+                raise EditorNavigationError("草稿行、标题或状态发生变化，停止删除。")
+
+        dialogs = page.locator('[role=dialog]:visible,[role=alertdialog]:visible,dialog:visible,'
+                               '.arco-modal:visible,.arco-popconfirm:visible,.ant-modal:visible,.ant-popconfirm:visible')
+        if dialogs.count():
+            raise EditorNavigationError("草稿列表有其他弹窗，未操作。")
+        check_target()
+        btn.click(timeout=2500)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and not dialogs.count():
+            self._check_control()
+            page.wait_for_timeout(100)
+        if dialogs.count() != 1:
+            raise EditorNavigationError("未识别唯一的删除提示，已停止，请刷新草稿箱核对。")
+        dialog = dialogs.element_handle(timeout=1200)
+        text = re.sub(r"\s+", "", dialog.inner_text())
+        title = re.sub(r"\s+", "", target["title"])
+        named = any(left + title + right in text for left,right in ("《》","“”","「」","【】"))
+        generic = re.search(r"(?:确认|确定|是否|真的|要)删除(?:该|本|此|这篇|这条|这份|当前)?(?:草稿|章节)(?:吗|么|[?？!！。，,]|删除后|取消)", text)
+        if (not re.search(r"(?:确认|确定|是否|真的|要)删除|删除(?:该|本|此|这|草稿|章节)", text)
+                or not (named or generic)
+                or (named and len(re.findall(r"[《“「【]", text)) != 1)
+                or re.search(r"全部|所有|批量|删除作品|删除书籍|删除小说|发布|审核", text)
+                or (not named and (not did.isdigit() or re.search(r"第.{1,8}章|[《“「【]", text)))):
+            raise EditorNavigationError("删除提示没有唯一对应所选草稿，未确认删除。")
+        confirm = [b for b in dialog.query_selector_all("button,[role=button]") if b.is_visible()
+                   and b.is_enabled() and re.sub(r"\s+", "", b.inner_text()) in {"删除","确认删除","确定删除","确认","确定"}]
+        if len(confirm) != 1 or re.sub(r"\s+", "", dialog.inner_text()) != text:
+            raise EditorNavigationError("删除确认按钮不唯一或弹窗已变化，未确认。")
+        check_target()
+        if dialogs.count() != 1 or re.sub(r"\s+", "", dialog.inner_text()) != text:
+            raise EditorNavigationError("删除弹窗发生变化，未确认。")
+        confirm[0].click(timeout=2500)
+        page.wait_for_timeout(800)
+
+    @_serialized_start
+    def start_draft_delete(self, book_id, bid, name, targets):
+        if self.update_busy():
+            raise RuntimeError("另有任务正在运行，请稍后再删除。")
+        book = storage.get_book(book_id)
+        if not book or not bid or (str(book.get("fanqie_book_id")), book["book_name"]) != (bid, name):
+            raise ValueError("目标作品已变化，请重新拉取。")
+        cached = {d["draft_id"]: d for d in self.get_cached_drafts(book_id)}
+        keys = [t["draft_id"] for t in targets]
+        if (not keys or len(set(keys)) != len(keys) or
+                any(t != {k:cached.get(t["draft_id"], {}).get(k) for k in
+                          ("draft_id","title","chapter_num","word_count")} for t in targets)):
+            raise ValueError("勾选项与已核对的草稿不一致，请重新拉取。")
+        with self._lock:
+            self._pause_event.set()
+            self._stop_requested = False
+            self._status = TaskStatus(state="running", mode="delete_drafts", book_id=book_id, book_name=name,
+                                      total=len(keys), dry_run=False, started_at=datetime.now().isoformat(" "))
+            self._draft_cache.pop(book_id, None)
+            self._draft_fetch[book_id] = dict(state="running", message="正在逐条核对并删除草稿…")
+        def worker():
+            self._browser_alive = True
+            state, message, done = "error", "删除未完成", 0
+            try:
+                from playwright.sync_api import sync_playwright
+                cfg = storage.get_selectors().get("draft_box", {})
+                with sync_playwright() as p:
+                    ctx = self._launch_persistent_context(p, headless=True)
+                    try:
+                        page = ctx.new_page()
+                        live = self._delete_snapshot(page, book, cfg)
+                        if any(live.get(k) != cached[k] for k in keys):
+                            raise EditorNavigationError("所选草稿已变化或非草稿状态，未删除。")
+                        for key in keys:
+                            target = cached[key]
+                            with self._lock:
+                                self._status.current_chapter = target.get("chapter_num")
+                                self._status.current_title = target["title"]
+                            self.emit_log("INFO", f"正在删除《{name}》草稿：{target['title']}")
+                            self._delete_one(page, book, cfg, target)
+                            del live[key]
+                            for attempt in range(3):
+                                after = self._delete_snapshot(page, book, cfg)
+                                if after == live:
+                                    break
+                                self._sleep_with_control(1)
+                            else:
+                                raise SubmissionUncertainError("刷新后未能确认仅目标草稿消失，请核对官网。")
+                            done += 1
+                            with self._lock:
+                                self._status.completed = self._status.succeeded = done
+                            self.emit_log("SUCCESS", f"草稿箱已核对移除：{target['title']}")
+                            n = target.get("chapter_num")
+                            rec = storage.get_book_progress(book_id)["records"].get(str(n), {})
+                            if (n and rec.get("mode") == "draft" and rec.get("status") == "success"
+                                    and catalog.draft_title_parts(f"第{n}章 " + rec["title"]) == catalog.draft_title_parts(target["title"])
+                                    and not any(row.get("chapter_num") == n for row in live.values())):
+                                storage.clear_book_progress(book_id, [n])
+                    finally:
+                        ctx.close()
+                state, message = "completed", f"《{name}》已核对移除 {done} 篇草稿，剩余 {len(live)} 篇。"
+            except Exception as exc:
+                state = "stopped" if isinstance(exc, TaskStoppedError) else "error"
+                message = f"已核对移除 {done}/{len(keys)} 篇，已停止，不自动重试。请刷新草稿箱。{exc}"
+            finally:
+                self._browser_alive = False
+                self.emit_log("SUCCESS" if state == "completed" else "WARN", message)
+                with self._lock:
+                    self._draft_sync_version += 1
+                    if state == "completed":
+                        self._draft_cache[book_id] = sorted(live.values(), key=lambda d:d.get("chapter_num") or 1000000)
+                    self._draft_fetch[book_id] = dict(state=("success" if live else "empty") if state == "completed" else "error",
+                        message=message, source="delete", version=self._draft_sync_version)
+                    self._status.state = state
+                    if state == "error":
+                        self._status.failed = 1
+                        self._status.alarm_message = message
+                    self._status.finished_at = datetime.now().isoformat(" ")
+        self._worker_thread = threading.Thread(target=worker, daemon=True)
+        self._worker_thread.start()
+        return self.get_status()
 
     # -------------------- 启动草稿箱批量定时发布 --------------------
 
@@ -2856,7 +3057,8 @@ class FanqieAutomator:
                     ctx = self._launch_persistent_context(p, headless=True)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-                    for idx, dr in enumerate(drafts):
+                    planned, _ = self._planned_batch(ctx, book_id, book, selectors, drafts, existing=True)
+                    for idx, dr in enumerate(planned):
                         self._check_control()
                         ch_num = catalog.nonnegative_int(dr.get("chapter_num"))
                         title = dr.get("title", f"草稿{idx + 1}")
@@ -2883,10 +3085,16 @@ class FanqieAutomator:
                                 allow_typo_continue=allow_typo_continue,
                             )
                             if ch_num is not None and result_status in ("success", "in_review"):
+                                with self._lock:
+                                    self._draft_cache[book_id] = [d for d in self._draft_cache.get(book_id, [])
+                                                                  if d["draft_id"] != dr["draft_id"]]
+                                    self._draft_sync_version += 1
+                                    self._draft_fetch[book_id] = dict(state="success", source="schedule",
+                                        version=self._draft_sync_version, message="已移除已确认提交的草稿。")
                                 storage.record_chapter_result(
                                     book_id=book_id,
                                     chapter_num=ch_num,
-                                    title=title,
+                                    title=dr["title"],
                                     mode="scheduled",
                                     status=result_status,
                                     scheduled_at=scheduled_at,
@@ -2931,6 +3139,10 @@ class FanqieAutomator:
                             with self._lock:
                                 self._status.completed += 1
                                 self._status.failed += 1
+                                if dr.get("rename_to"):
+                                    self._status.state = "error"
+                                    self._status.alarm_message = "改名草稿处理异常，请重新拉取核对后再操作。"
+                                    return
 
                         finally:
                             for extra_page in ctx.pages:
@@ -2972,7 +3184,89 @@ class FanqieAutomator:
 
     # -------------------- 启动本地稿件批量发布 --------------------
 
-    def _import_draft_list(self, ctx, book_id, book, selectors):
+    def _title_history(self, page, book):
+        """Read only status-backed chapter rows on the verified management page."""
+        bid, name = str(book["fanqie_book_id"]), book["book_name"]
+        history, previous, seen = [], None, set()
+        for index in range(50):
+            deadline = time.monotonic() + 2.5
+            while True:
+                self._check_control()
+                _require_book_manage(page, bid, name)
+                rows = page.locator("tr:visible, [role=row]:visible").evaluate_all(r"""rows =>
+                    rows.map(r => [...r.querySelectorAll('td,[role=cell],[role=gridcell]')]
+                    .filter(c => c.getClientRects().length).map(c => c.innerText.trim()))""")
+                titles = [cell for row in rows if any(v in ("已发布","审核中","待发布","已定时","待审核") for v in row)
+                          for cell in row if catalog.draft_title_parts(cell)[0] is not None]
+                if titles and titles != previous:
+                    break
+                if time.monotonic() >= deadline or page.get_by_text(
+                        re.compile(r"^(暂无章节|暂无数据|还没有章节)$")).first.is_visible():
+                    return history
+                page.wait_for_timeout(150)
+            if tuple(titles) in seen:
+                self.emit_log("WARN", "章节管理返回重复页面，查重以已读取记录为准。")
+                break
+            seen.add(tuple(titles))
+            history.extend(titles)
+            if index and index % 5 == 0:
+                self.emit_log("INFO", f"查重已读取 {len(history)} 条章节记录…")
+            pager = page.locator('[title="下一页"]:visible,[aria-label="下一页"]:visible,.arco-pagination-item-next:visible')
+            if pager.count() != 1 or not pager.is_enabled() or pager.evaluate(
+                    "e=>!!e.closest('[disabled],[aria-disabled=true],[class*=-disabled]')"):
+                break
+            _require_book_manage(page, bid, name)
+            previous = titles
+            try:
+                pager.click(timeout=2000)
+            except Exception:
+                self.emit_log("WARN", "历史章节翻页未完成，查重以已读取记录为准。")
+                break
+        return history
+
+    def _planned_batch(self, ctx, book_id, book, selectors, items, *, existing=False, importing=False):
+        self.emit_log("INFO", "正在核对同书章节标题、草稿箱和本地记录…")
+        records = storage.get_book_progress(book_id)["records"]
+        history = []
+        drafts = self.get_cached_drafts(book_id)
+        try:
+            drafts = self._import_draft_list(ctx, book_id, book, selectors, history=history,
+                                             optional=not (importing or existing))
+        except (TaskStoppedError, AntiMixupError):
+            raise
+        except Exception as exc:
+            if importing or existing:
+                raise
+            self.emit_log("WARN", f"草稿箱未刷新，仅按本次读取到的章节、缓存和本地记录查重：{exc}")
+        if importing:
+            txt_import.check_conflicts(items, drafts, records)
+        if existing:
+            selected = {d["draft_id"] for d in items}
+            submitted = {catalog.draft_title_parts(t)[0] for t in history}
+            submitted.update(d.get("chapter_num") for d in drafts if d["draft_id"] not in selected)
+            for d in items:
+                n = d.get("chapter_num")
+                rec = records.get(str(n), {})
+                if n and (n in submitted or (rec.get("mode") != "draft" and
+                        rec.get("status") in ("success", "in_review", "uncertain"))):
+                    raise ValueError(f"第 {n} 章另有同章草稿、发布记录或待核对，已停止排期。")
+            live = {row["draft_id"]: row for row in drafts}
+            if any(live.get(d["draft_id"], {}).get("title") != d["title"] for d in items):
+                raise ValueError("所选草稿已变化，请重新拉取后再排期。")
+        else:
+            occupied = {catalog.draft_title_parts(t)[0] for t in history}
+            occupied.update(d.get("chapter_num") for d in drafts)
+            for ch in items:
+                if int(ch["chapter_num"]) in occupied:
+                    raise ValueError(f"官网已有第 {ch['chapter_num']} 章，请核对后再操作，不覆盖。")
+        planned = catalog.plan_titles(items, drafts, records, history, existing=existing)
+        self.emit_log("INFO", f"参与查重：章节管理 {len(history)} 条、草稿 {len(drafts)} 篇及本地记录。")
+        for old, new in zip(items, planned):
+            if old["title"] != new["title"] or new.get("rename_to"):
+                self.emit_log("INFO", f"第 {old['chapter_num']} 章《{old['title']}》重名，计划使用数字标题《{old['chapter_num']}》。")
+        return planned, drafts
+
+    def _import_draft_list(self, ctx, book_id, book, selectors, *, history=None, optional=False):
         """Read all verified pages without leaving the active editor or clicking save."""
         self._check_control()
         probe = ctx.new_page()
@@ -2980,6 +3274,13 @@ class FanqieAutomator:
             probe.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
             bid, name = str(book["fanqie_book_id"]), book["book_name"]
             cfg = selectors.get("draft_box", {})
+            if history is not None:
+                history.extend(self._title_history(probe, book))
+                if optional and not probe.get_by_text(_DRAFT_TAB).count():
+                    self.emit_log("WARN", "未读取到草稿入口，按本地草稿缓存查重。")
+                    return self.get_cached_drafts(book_id)
+                if history:
+                    probe.goto(book["writer_url"], wait_until="domcontentloaded", timeout=30000)
             scope, evidence = _open_verified_drafts(probe, bid, cfg, book_name=name)
             drafts = []
             for rows in _draft_pages(probe, scope, cfg, evidence, book_id=bid, book_name=name):
@@ -2988,6 +3289,8 @@ class FanqieAutomator:
             drafts = sorted(catalog.merge_drafts(drafts), key=lambda d: d.get("chapter_num") or 1000000)
         finally:
             probe.close()
+        if history is not None:
+            return drafts  # preflight must not clear the visible schedule or selection
         with self._lock:
             self._draft_cache[book_id] = drafts
             self._draft_sync_version += 1
@@ -3034,7 +3337,7 @@ class FanqieAutomator:
                     or import_target != (str(book.get("fanqie_book_id") or ""), book["book_name"])):
                 raise ValueError("导入目标已变化或不可新建章节，请重新同步作品并选择 TXT。")
             txt_import.validate(chapters)
-        if mode == "publish_now" and not dry_run and chapters:
+        if not dry_run and chapters and import_target is None:
             records = storage.get_book_progress(book_id)["records"]
             seen = set()
             for ch in chapters:
@@ -3043,8 +3346,7 @@ class FanqieAutomator:
                     raise ValueError(f"第 {n} 章重复，请只保留一份。")
                 seen.add(n)
                 record = records.get(str(n), {})
-                if (record.get("status") in ("in_review", "uncertain")
-                        or (record.get("status") == "success" and record.get("mode") != "draft")):
+                if record.get("status") in ("in_review", "uncertain", "success"):
                     raise ValueError(f"第 {n} 章已有发布记录或待核对，请取消勾选，不要重复发布。")
         if not chapters:
             raise ValueError("请至少勾选一个章节")
@@ -3095,12 +3397,9 @@ class FanqieAutomator:
                     ctx = self._launch_persistent_context(p, headless=True)
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-                    if import_target is not None:
-                        self.emit_log("INFO", "TXT 导入：正在核对官网草稿箱和本地进度，仅保存草稿。")
-                        before = self._import_draft_list(ctx, book_id, book, selectors)
-                        txt_import.check_conflicts(chapters, before, storage.get_book_progress(book_id)["records"])
-
-                    for idx, ch in enumerate(chapters):
+                    planned, before = self._planned_batch(ctx, book_id, book, selectors, chapters,
+                                                          importing=import_target is not None)
+                    for idx, ch in enumerate(planned):
                         self._check_control()
                         ch_num = int(ch["chapter_num"])
                         ch_title = ch.get("title", f"第{ch_num}章")

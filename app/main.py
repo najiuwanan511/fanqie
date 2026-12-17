@@ -276,6 +276,32 @@ class TxtDraftRequest(BaseModel):
     chapters: List[TxtChapter] = Field(min_length=1, max_length=txt_import.MAX_CHAPTERS)
 
 
+class DeleteTarget(BaseModel):
+    draft_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    chapter_num: int | None
+    word_count: int = Field(ge=0)
+
+
+class DeleteDraftsRequest(BaseModel):
+    book_id: str
+    fanqie_book_id: str = Field(pattern=r"^[0-9]+$")
+    book_name: str
+    drafts: List[DeleteTarget] = Field(min_length=1, max_length=100)
+    confirmed: bool = Field(strict=True)
+
+
+@app.post("/api/drafts/delete")
+def delete_drafts(req: DeleteDraftsRequest):
+    try:
+        if not req.confirmed:
+            raise ValueError("请先确认要删除的官网草稿。")
+        return automator.start_draft_delete(req.book_id, req.fanqie_book_id, req.book_name,
+                                            [d.model_dump() for d in req.drafts])
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/drafts/preview-txt")
 async def preview_txt(files: List[UploadFile] = File(...)):
     result = []

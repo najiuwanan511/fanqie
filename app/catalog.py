@@ -101,3 +101,51 @@ def merge_drafts(rows):
         if url:
             by_url[url] = index
     return result
+
+
+def plan_titles(chapters, drafts, records, published, *, existing=False):
+    """Keep original input/order. Allocate titles in chapter order, only within one book."""
+    selected = {str(c["draft_id"]) for c in chapters} if existing else set()
+    def key(title):
+        return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(title)).strip()).casefold()
+
+    def label(title):
+        return key(_PREFIX.sub("", unicodedata.normalize("NFKC", str(title)), count=1))
+
+    taken = {label(t) for t in published}
+    for d in drafts:
+        if str(d["draft_id"]) not in selected:
+            taken.add(label(d["title"]))
+    selected_nums = {c.get("chapter_num") for c in chapters}
+    for n, rec in records.items():
+        if rec.get("status") not in ("success", "in_review", "uncertain"):
+            continue
+        if existing and rec.get("mode") == "draft" and nonnegative_int(n) in selected_nums:
+            continue  # local save record may be this exact draft
+        title = rec.get("title") or ""
+        taken.add(label(title) if rec.get("mode") == "scheduled" and
+                  draft_title_parts(title)[0] == nonnegative_int(n) else key(title))
+
+    result = [dict(c) for c in chapters]
+    names = [(label if existing else key)(c.get("title", "")) for c in result]
+    reserved = set(names)
+    numbers = set()
+    for i in sorted(range(len(result)), key=lambda i: nonnegative_int(result[i].get("chapter_num")) or 0):
+        ch = result[i]
+        n = nonnegative_int(ch.get("chapter_num"))
+        if n and n in numbers:
+            raise ValueError(f"第 {n} 章重复，请只保留一份。改标题不会更改章号。")
+        numbers.add(n)
+        name = names[i]
+        if name and name in taken:
+            if not n:
+                raise ValueError(f"《{ch['title']}》重名但未识别章号，请先补充章号。")
+            if str(n) in taken or str(n) in reserved:
+                raise ValueError(f"第 {n} 章重名，数字标题《{n}》也已占用，请手动改标题。")
+            if existing:
+                ch["rename_to"] = str(n)  # locate by the unmodified draft first
+            else:
+                ch["title"] = str(n)
+            name = str(n)
+        taken.add(name)
+    return result

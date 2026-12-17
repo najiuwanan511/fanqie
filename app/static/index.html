@@ -307,7 +307,7 @@
               一键拉取该书草稿箱文章
             </button>
             <p class="hint-text" style="margin-top: 8px;">
-              支持合并稿或多个单章 TXT。导入只存草稿，不会发布；定时发布需另行操作。
+              支持合并稿或多个单章 TXT。导入只存草稿，不会发布；定时发布需另行操作。重名标题自动改为数字章号。
             </p>
           </div>
 
@@ -387,6 +387,7 @@
 
             <div class="filter-bar">
               <div class="quick-select-btns">
+                <button id="btn-draft-delete" class="btn btn-danger btn-sm" disabled>删除选中草稿</button>
                 <button id="btn-draft-select-all" class="btn btn-light btn-sm">全选草稿</button>
                 <button id="btn-draft-select-none" class="btn btn-light btn-sm">取消全选</button>
                 <button id="btn-draft-select-first-n" class="btn btn-light btn-sm">快速勾选前 N 章（按每日章数）</button>
@@ -403,11 +404,12 @@
                     <th style="width: 88px;">字数</th>
                     <th style="width: 125px;">计划发布日期</th>
                     <th style="width: 96px;">计划时间</th>
+                    <th style="width: 72px;">操作</th>
                   </tr>
                 </thead>
                 <tbody id="draft-tbody">
                   <tr>
-                    <td colspan="6" class="empty-cell">点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱</td>
+                    <td colspan="7" class="empty-cell">点击左侧「一键拉取该书草稿箱文章」读取当前书籍在番茄后台的草稿箱</td>
                   </tr>
                 </tbody>
               </table>
@@ -560,12 +562,23 @@
     </form>
   </dialog>
 
+  <dialog id="delete-drafts" aria-labelledby="delete-heading">
+    <h3 id="delete-heading">删除官网草稿</h3>
+    <p id="delete-book"></p>
+    <ol id="delete-list"></ol>
+    <p class="delete-warning">这会删除番茄官网上的草稿，软件无法撤销。与定时发布的试跑开关、批次数量无关。</p>
+    <label><input type="checkbox" id="delete-ack"> 我已核对作品和全部待删除章节</label>
+    <div class="delete-controls">
+      <button id="delete-cancel" class="btn btn-light" autofocus>取消</button>
+      <button id="delete-confirm" class="btn btn-danger" disabled>确认删除</button>
+    </div>
+  </dialog>
   <dialog id="txt-import" aria-labelledby="txt-heading">
     <div class="modal-header">
       <div><h3 id="txt-heading">导入 TXT 到草稿箱</h3><div id="txt-book"></div></div>
       <button class="btn btn-light btn-sm" id="txt-close">取消</button>
     </div>
-    <div class="txt-info">请核对分章、标题和正文。可直接改章号与标题；未识别章号时需手动填写。只保存勾选项，不发布。</div>
+    <div class="txt-info">请核对分章、标题和正文。可直接改章号与标题；未识别章号时需手动填写。同书重名时，后续标题自动改为数字章号。只保存勾选项，不发布。</div>
     <div id="txt-list"></div>
     <div class="txt-foot">
       <label><input id="txt-all" type="checkbox" checked /> 全选</label>
