@@ -100,11 +100,11 @@ class SchedulePicker(unittest.TestCase):
         self.assertEqual(self.submit(dry=True), "dry_run")
         self.check_counts(1, 0)
 
-    def test_changed_date_does_not_retry(self):
+    def test_changed_date_repairs_only_date(self):
         self.setup_form(CLOCK.replace("RESET", "document.querySelector('input[type=date]').value='2026-12-17';"))
-        with self.assertRaisesRegex(EditorNavigationError, "日期已变化"):
-            self.submit()
-        self.check_counts(1, 0)
+        self.assertEqual(self.submit(), "success")
+        self.assertEqual(self.page.locator("input[type=date]").input_value(), CHAPTER["publish_date"])
+        self.check_counts(1, 1)
 
     def test_explicit_restriction_reported(self):
         self.setup_form('<input type=time><div class="arco-form-message">定时发布至少提前两小时</div>')
